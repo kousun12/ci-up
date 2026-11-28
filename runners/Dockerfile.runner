@@ -1,0 +1,125 @@
+# Generic Ubuntu 24.04 GitHub Actions runner image with common JS/TS, Python,
+# Postgres client, and headless Chromium/Playwright system dependencies pre-baked.
+#
+# Build locally on your CI host:
+#   docker build -f runners/Dockerfile.runner -t ci-runner:local runners/
+#
+# Or override versions at build time:
+#   docker build --build-arg NODE_VERSION=26.13.1 --build-arg PNPM_VERSION=11.28.9 \
+#     --build-arg BUN_VERSION=1.4.3 --build-arg PYTHON_VERSION=3.12 \
+#     -f runners/Dockerfile.runner -t ci-runner:local runners/
+
+FROM ghcr.io/actions/actions-runner:latest
+
+ARG NODE_VERSION=26.13.1
+ARG PNPM_VERSION=11.28.9
+ARG BUN_VERSION=1.4.3
+ARG PYTHON_VERSION=3.12
+
+USER root
+
+RUN set -eu; \
+  export DEBIAN_FRONTEND=noninteractive; \
+  apt-get update -qq; \
+  apt-get install -y -qq --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    cmake \
+    curl \
+    ffmpeg \
+    fontconfig \
+    fonts-liberation \
+    fonts-noto-color-emoji \
+    git \
+    git-lfs \
+    gnupg \
+    jq \
+    libbz2-dev \
+    libcairo2-dev \
+    libdrm2 \
+    libffi-dev \
+    libgbm1 \
+    libgif-dev \
+    libjpeg-dev \
+    libmagic1 \
+    libnspr4 \
+    libnss3 \
+    libpango1.0-dev \
+    libpq-dev \
+    libreadline-dev \
+    librsvg2-dev \
+    libsqlite3-dev \
+    libssl-dev \
+    libxcomposite1 \
+    libxdamage1 \
+    libxfixes3 \
+    libxkbcommon0 \
+    libxml2-dev \
+    libxrandr2 \
+    libxshmfence1 \
+    libxslt1-dev \
+    make \
+    pkg-config \
+    postgresql-client \
+    ripgrep \
+    rsync \
+    tar \
+    unzip \
+    xz-utils \
+    zip \
+    zlib1g-dev \
+    zstd; \
+  for pair in \
+    'libasound2t64:libasound2' \
+    'libatk1.0-0t64:libatk1.0-0' \
+    'libatk-bridge2.0-0t64:libatk-bridge2.0-0' \
+    'libatspi2.0-0t64:libatspi2.0-0' \
+    'libcups2t64:libcups2'; do \
+    primary="${pair%%:*}"; \
+    fallback="${pair#*:}"; \
+    if apt-cache show "$primary" >/dev/null 2>&1; then \
+      apt-get install -y -qq --no-install-recommends "$primary"; \
+    elif apt-cache show "$fallback" >/dev/null 2>&1; then \
+      apt-get install -y -qq --no-install-recommends "$fallback"; \
+    fi; \
+  done; \
+  rm -rf /var/lib/apt/lists/*; \
+  git lfs install --system
+
+# Install Node into both the GitHub Actions toolcache and /usr/local/bin so
+# actions/setup-node finds it immediately without a network download.
+RUN set -eu; \
+  arch="$(dpkg --print-architecture)"; \
+  case "$arch" in \
+    amd64) node_arch=x64 ;; \
+    arm64) node_arch=arm64 ;; \
+    *) echo "Unsupported arch: $arch" >&2; exit 1 ;; \
+  esac; \
+  tool_dir="/opt/hostedtoolcache/node/${NODE_VERSION}/${node_arch}"; \
+  mkdir -p "$tool_dir"; \
+  curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" \
+    | tar -xJ --strip-components=1 -C "$tool_dir"; \
+  touch "/opt/hostedtoolcache/node/${NODE_VERSION}/${node_arch}.complete"; \
+  ln -sf "${tool_dir}/bin/node" /usr/local/bin/node; \
+  ln -sf "${tool_dir}/bin/npm" /usr/local/bin/npm; \
+  ln -sf "${tool_dir}/bin/npx" /usr/local/bin/npx; \
+  npm install -g "pnpm@${PNPM_VERSION}"; \
+  ln -sf "${tool_dir}/bin/pnpm" /usr/local/bin/pnpm; \
+  ln -sf "${tool_dir}/bin/pnpx" /usr/local/bin/pnpx; \
+  chown -R runner:runner /opt/hostedtoolcache
+
+# Install Bun system-wide.
+RUN set -eu; \
+  BUN_INSTALL=/usr/local curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}"; \
+  chmod -R a+rX /usr/local/bin/bun /usr/local/bin/bunx 2>/dev/null || true
+
+# Install uv / uvx and pre-warm Python.
+RUN set -eu; \
+  curl -fsSL https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh; \
+  UV_PYTHON_INSTALL_DIR=/opt/uv-python /usr/local/bin/uv python install "${PYTHON_VERSION}"; \
+  chmod -R a+rX /opt/uv-python
+
+ENV RUNNER_TOOL_CACHE=/opt/hostedtoolcache \
+    UV_PYTHON_INSTALL_DIR=/opt/uv-python
+
+USER runner

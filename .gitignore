@@ -1,0 +1,7 @@
+# Local environment, secrets, and generated runner values
+.env
+*.pem
+*.key
+values.local.yaml
+tmp/
+.DS_Store

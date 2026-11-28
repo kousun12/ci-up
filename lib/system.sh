@@ -1,0 +1,255 @@
+# Sourced by bootstrap.sh (Ubuntu 24.04+ Linux).
+APT_UPDATED=0
+
+run_root() {
+  if (( EUID == 0 )); then
+    "$@"
+  else
+    sudo "$@"
+  fi
+}
+
+valid_hostname() {
+  local name=$1
+  (( ${#name} >= 1 && ${#name} <= 63 )) &&
+    [[ $name =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]]
+}
+
+require_ubuntu() {
+  if [[ $(uname -s) != Linux ]]; then
+    printf 'ci-up only runs on Linux (Ubuntu 24.04 or newer).\n' >&2
+    exit 1
+  fi
+  if [[ ! -r /etc/os-release ]]; then
+    printf 'Cannot read /etc/os-release; ci-up requires Ubuntu 24.04 or newer.\n' >&2
+    exit 1
+  fi
+  local id version_id major
+  # shellcheck disable=SC1091
+  id=$(source /etc/os-release && printf '%s' "${ID:-}")
+  # shellcheck disable=SC1091
+  version_id=$(source /etc/os-release && printf '%s' "${VERSION_ID:-}")
+  major=${version_id%%.*}
+  if [[ $id != ubuntu ]] || [[ ! $major =~ ^[0-9]+$ ]] || (( major < 24 )); then
+    printf 'ci-up requires Ubuntu 24.04 or newer (detected: %s %s).\n' "${id:-unknown}" "${version_id:-unknown}" >&2
+    exit 1
+  fi
+}
+
+ubuntu_codename() {
+  # shellcheck disable=SC1091
+  source /etc/os-release && printf '%s' "${VERSION_CODENAME:-noble}"
+}
+
+apt_update_once() {
+  if (( ! APT_UPDATED )); then
+    run_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    APT_UPDATED=1
+  fi
+}
+
+apt_install() {
+  apt_update_once
+  run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@"
+}
+
+install_base_packages() {
+  printf 'Installing base system packages and native CI libraries...\n'
+  apt_install \
+    apt-transport-https \
+    btop \
+    build-essential \
+    ca-certificates \
+    cmake \
+    curl \
+    dnsutils \
+    fail2ban \
+    ffmpeg \
+    fontconfig \
+    fonts-liberation \
+    fonts-noto-color-emoji \
+    fzf \
+    git \
+    git-lfs \
+    gnupg \
+    htop \
+    iotop \
+    jq \
+    libbz2-dev \
+    libcairo2-dev \
+    libffi-dev \
+    libgif-dev \
+    libjpeg-dev \
+    libmagic1 \
+    libpango1.0-dev \
+    libpq-dev \
+    libreadline-dev \
+    librsvg2-dev \
+    libsqlite3-dev \
+    libssl-dev \
+    libxml2-dev \
+    libxslt1-dev \
+    lsb-release \
+    lsof \
+    make \
+    ncdu \
+    nvme-cli \
+    openssh-server \
+    pkg-config \
+    postgresql-client \
+    ripgrep \
+    rsync \
+    smartmontools \
+    software-properties-common \
+    sysstat \
+    tar \
+    tmux \
+    ufw \
+    unattended-upgrades \
+    unzip \
+    wget \
+    xfsprogs \
+    xz-utils \
+    zip \
+    zlib1g-dev \
+    zsh \
+    zsh-syntax-highlighting \
+    zstd
+  git lfs install --skip-repo >/dev/null 2>&1 || true
+}
+
+install_playwright_deps() {
+  printf 'Installing headless Chromium / Playwright system libraries...\n'
+  local -a pkgs=(
+    libdrm2
+    libgbm1
+    libnspr4
+    libnss3
+    libxcomposite1
+    libxdamage1
+    libxfixes3
+    libxkbcommon0
+    libxrandr2
+    libxshmfence1
+  )
+  local pair primary fallback
+  # Ubuntu 24.04 renamed several 64-bit time_t libraries with a t64 suffix.
+  for pair in \
+    'libasound2t64:libasound2' \
+    'libatk1.0-0t64:libatk1.0-0' \
+    'libatk-bridge2.0-0t64:libatk-bridge2.0-0' \
+    'libatspi2.0-0t64:libatspi2.0-0' \
+    'libcups2t64:libcups2'; do
+    primary=${pair%%:*}
+    fallback=${pair#*:}
+    if apt-cache show "$primary" >/dev/null 2>&1; then
+      pkgs+=("$primary")
+    elif apt-cache show "$fallback" >/dev/null 2>&1; then
+      pkgs+=("$fallback")
+    fi
+  done
+  apt_install "${pkgs[@]}"
+}
+
+configure_sysctl_and_limits() {
+  local sysctl_dst=/etc/sysctl.d/99-ci-up.conf
+  local limits_dst=/etc/security/limits.d/99-ci-up-limits.conf
+  if [[ ! -f $sysctl_dst ]] || ! cmp -s "$ROOT/config/99-ci-up.conf" "$sysctl_dst"; then
+    printf 'Applying CI kernel sysctl tuning (%s)...\n' "$sysctl_dst"
+    run_root install -m 644 "$ROOT/config/99-ci-up.conf" "$sysctl_dst"
+    run_root sysctl --system >/dev/null
+  else
+    printf 'Keeping existing %s\n' "$sysctl_dst"
+  fi
+  if [[ ! -f $limits_dst ]] || ! cmp -s "$ROOT/config/99-ci-up-limits.conf" "$limits_dst"; then
+    printf 'Applying CI file descriptor and process limits (%s)...\n' "$limits_dst"
+    run_root install -m 644 "$ROOT/config/99-ci-up-limits.conf" "$limits_dst"
+  else
+    printf 'Keeping existing %s\n' "$limits_dst"
+  fi
+}
+
+configure_unattended_upgrades() {
+  local auto_cfg=/etc/apt/apt.conf.d/20auto-upgrades
+  if [[ ! -f $auto_cfg ]] || ! grep -Fq 'Unattended-Upgrade "1"' "$auto_cfg"; then
+    printf 'Enabling unattended security upgrades...\n'
+    run_root tee "$auto_cfg" >/dev/null <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+  fi
+}
+
+configure_data_dirs() {
+  local base=$1 sub
+  printf 'Ensuring CI cache and workspace directories under %s...\n' "$base"
+  run_root mkdir -p "$base/work" "$base/cache"
+  for sub in pnpm uv pip bun npm playwright toolcache actions registry; do
+    run_root mkdir -p "$base/cache/$sub"
+    # World-writable with sticky bit so host users and container runner UIDs can share caches.
+    run_root chmod 1777 "$base/cache/$sub"
+  done
+  run_root chmod 1777 "$base/work"
+}
+
+configure_firewall() {
+  printf 'Configuring UFW firewall (allow OpenSSH and Tailscale, deny other inbound)...\n'
+  run_root ufw default deny incoming >/dev/null
+  run_root ufw default allow outgoing >/dev/null
+  run_root ufw allow OpenSSH >/dev/null
+  run_root ufw allow in on tailscale0 >/dev/null
+  if (( WITH_K3S )); then
+    # Allow k3s pod and service CIDRs to reach host-local cache services (e.g., registry mirror).
+    run_root ufw allow in on cni0 >/dev/null
+    run_root ufw allow in on flannel.1 >/dev/null
+  fi
+  run_root ufw --force enable >/dev/null
+}
+
+has_authorized_ssh_key() {
+  local file=$1
+  [[ -f $file && -r $file ]] &&
+    grep -Eq '^[[:space:]]*(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)[[:space:]]+' "$file"
+}
+
+harden_ssh() {
+  local keyfile=$HOME/.ssh/authorized_keys
+  local dropin=/etc/ssh/sshd_config.d/99-ci-up-hardening.conf
+  if ! has_authorized_ssh_key "$keyfile" && ! has_authorized_ssh_key /root/.ssh/authorized_keys; then
+    warn "Refusing to disable SSH password auth: no valid public key found in $keyfile or /root/.ssh/authorized_keys."
+    return 1
+  fi
+  printf 'Hardening SSH configuration (%s)...\n' "$dropin"
+  run_root mkdir -p /etc/ssh/sshd_config.d
+  run_root tee "$dropin" >/dev/null <<'EOF'
+# Managed by ci-up: require key-based SSH authentication.
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+PermitRootLogin prohibit-password
+PubkeyAuthentication yes
+EOF
+  if ! run_root sshd -t; then
+    run_root rm -f "$dropin"
+    warn 'sshd config validation failed; reverted SSH hardening drop-in.'
+    return 1
+  fi
+  run_root systemctl reload ssh 2>/dev/null || run_root systemctl reload sshd 2>/dev/null || true
+}
+
+configure_hostname() {
+  local name=$1
+  valid_hostname "$name" || { warn "Invalid hostname: $name"; return 1; }
+  printf 'Setting system hostname to %s...\n' "$name"
+  run_root hostnamectl set-hostname "$name"
+  if grep -Eq '^127\.0\.1\.1[[:space:]]+' /etc/hosts; then
+    run_root sed -i -E "s|^127\.0\.1\.1[[:space:]].*|127.0.1.1 $name|" /etc/hosts
+  else
+    printf '127.0.1.1 %s\n' "$name" | run_root tee -a /etc/hosts >/dev/null
+  fi
+  if command -v tailscale >/dev/null 2>&1 && tailscale status >/dev/null 2>&1; then
+    if ! run_root tailscale set --hostname "$name"; then
+      warn "Could not update Tailscale hostname; run: sudo tailscale set --hostname $name"
+    fi
+  fi
+}

@@ -1,0 +1,35 @@
+# Optional host-local CI cache services:
+#   1. registry-mirror: Docker Hub pull-through cache on :5000 (avoids pull rate limits
+#      and serves base images like postgres:16 from local NVMe).
+#   2. actions-cache:   Optional local GitHub Actions cache server on :3000 (for use with
+#      custom/forked runners that honor CUSTOM_ACTIONS_RESULTS_URL).
+#
+# Start both services on your CI host:
+#   CI_DATA_DIR=/srv/ci docker compose -f runners/cache-services.compose.yml up -d
+#
+# Or start only the Docker Hub mirror:
+#   CI_DATA_DIR=/srv/ci docker compose -f runners/cache-services.compose.yml up -d registry-mirror
+
+services:
+  registry-mirror:
+    image: registry:2
+    container_name: ci-registry-mirror
+    restart: unless-stopped
+    ports:
+      - "${REGISTRY_BIND_ADDR:-0.0.0.0}:5000:5000"
+    environment:
+      REGISTRY_PROXY_REMOTEURL: https://registry-1.docker.io
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+    volumes:
+      - "${CI_DATA_DIR:-/srv/ci}/cache/registry:/var/lib/registry"
+
+  actions-cache:
+    image: ghcr.io/falcondev-oss/github-actions-cache-server:latest
+    container_name: ci-actions-cache
+    restart: unless-stopped
+    ports:
+      - "${CACHE_BIND_ADDR:-127.0.0.1}:3000:3000"
+    environment:
+      API_BASE_URL: "${ACTIONS_CACHE_BASE_URL:-http://127.0.0.1:3000}"
+    volumes:
+      - "${CI_DATA_DIR:-/srv/ci}/cache/actions:/app/.data"

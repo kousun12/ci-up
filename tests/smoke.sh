@@ -1,0 +1,169 @@
+#!/bin/bash
+# Offline smoke checks for ci-up. Safe to run on macOS or Linux without touching host state.
+set -euo pipefail
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+warn() { printf 'Warning: %s\n' "$*" >&2; }
+
+# 1. Syntax check every shell script and zsh config.
+for file in \
+  "$ROOT/bootstrap.sh" \
+  "$ROOT"/lib/*.sh \
+  "$ROOT"/runners/*.sh \
+  "$ROOT/tests/smoke.sh"; do
+  /bin/bash -n "$file"
+done
+if command -v zsh >/dev/null 2>&1; then
+  zsh -n "$ROOT/config/zshrc.zsh"
+fi
+/bin/bash -n "$ROOT/config/bash_aliases"
+
+# 2. Validate JSON and sysctl configs.
+if command -v jq >/dev/null 2>&1; then
+  jq -e '."storage-driver" == "overlay2" and .features.buildkit == true' "$ROOT/config/docker-daemon.json" >/dev/null
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert d["storage-driver"] == "overlay2" and d["features"]["buildkit"] is True' "$ROOT/config/docker-daemon.json"
+fi
+grep -Eq '^fs\.inotify\.max_user_watches[[:space:]]*=[[:space:]]*1048576$' "$ROOT/config/99-ci-up.conf"
+grep -Eq '^\* soft nofile 1048576$' "$ROOT/config/99-ci-up-limits.conf"
+
+# 3. Exercise bootstrap.sh CLI parsing and --dry-run without modifying HOME.
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/ci-up-test.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+export HOME="$scratch/home with spaces"
+unset NVM_DIR ZDOTDIR
+mkdir -p "$HOME"
+
+plan=$(/bin/bash "$ROOT/bootstrap.sh" --dry-run)
+[[ $plan == *'Ubuntu 24.04+'* && $plan == *'Playwright'* && $plan == *'Docker Engine'* &&
+   $plan == *'Tailscale'* && $plan == *'UFW firewall'* && $plan == *'/srv/ci/cache/'* &&
+   $plan != *'k3s'* && $plan != *'Disable SSH password'* && $plan != *'Set system hostname'* ]]
+
+plan=$(/bin/bash "$ROOT/bootstrap.sh" --dry-run --with-k3s --harden-ssh --hostname ci-lax-1 --data-dir /mnt/nvme)
+[[ $plan == *'k3s'* && $plan == *'Disable SSH password'* && $plan == *'ci-lax-1'* && $plan == *'/mnt/nvme/cache/'* ]]
+
+plan=$(/bin/bash "$ROOT/bootstrap.sh" --dry-run --skip-docker --skip-runtimes --skip-firewall)
+[[ $plan != *'Docker Engine'* && $plan != *'Install nvm'* && $plan != *'UFW firewall'* ]]
+
+[[ -z $(ls -A "$HOME") ]]
+
+# 4. Reject invalid flag combinations and invalid hostnames/paths.
+for bad in \
+  '--doctor --dry-run' \
+  '--doctor --with-k3s' \
+  '--doctor --hostname ci-1' \
+  '--hostname' \
+  '--hostname=' \
+  '--hostname -bad' \
+  '--hostname bad-' \
+  '--hostname bad.local' \
+  '--data-dir relative/path'; do
+  rc=0
+  # shellcheck disable=SC2086
+  /bin/bash "$ROOT/bootstrap.sh" --dry-run $bad >/dev/null 2>&1 || rc=$?
+  [[ $rc == 64 ]]
+done
+
+# 5. Exercise --doctor in read-only mode.
+rc=0
+report=$(/bin/bash "$ROOT/bootstrap.sh" --doctor --data-dir "$scratch/missing-ci") || rc=$?
+[[ $rc == 1 && $report == *'ci-up doctor (local read-only checks)'* &&
+   $report == *'CHECK Managed zsh config:'* &&
+   $report == *'No changes made.'* ]]
+[[ -z $(ls -A "$HOME") ]]
+
+# 6. Unit-test lib helpers without touching the host.
+# shellcheck source=../lib/system.sh
+source "$ROOT/lib/system.sh"
+# shellcheck source=../lib/shell.sh
+source "$ROOT/lib/shell.sh"
+
+valid_hostname ci-lax-1
+valid_hostname a
+for bad_host in '' '-bad' 'bad-' 'bad.local'; do
+  if valid_hostname "$bad_host"; then
+    printf 'Expected invalid hostname to fail: %s\n' "$bad_host" >&2
+    exit 1
+  fi
+done
+
+# SSH key detector must reject empty/comment-only files and accept valid public keys.
+printf '# only comments\n\n' > "$scratch/empty_keys"
+if has_authorized_ssh_key "$scratch/empty_keys"; then
+  printf 'Expected empty authorized_keys to be rejected\n' >&2
+  exit 1
+fi
+printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixtureKeyForSmokeTestsOnly test@example\n' > "$scratch/valid_keys"
+has_authorized_ssh_key "$scratch/valid_keys"
+
+# 7. Exercise install_zsh_config backup and idempotency.
+printf '# Existing config\nexport CI_UP_TEST=untouched\n' > "$HOME/.zshrc"
+cp "$HOME/.zshrc" "$scratch/original"
+install_zsh_config
+cmp "$ROOT/config/bash_aliases" "$HOME/.bash_aliases"
+printf '\n# user-owned alias\n' >> "$HOME/.bash_aliases"
+cp "$HOME/.bash_aliases" "$scratch/custom-aliases"
+install_zsh_config
+cmp "$scratch/custom-aliases" "$HOME/.bash_aliases"
+backups=("$HOME/.zshrc.ci-up-backup."*)
+[[ ${#backups[@]} == 1 ]]
+cmp "${backups[0]}" "$scratch/original"
+[[ $(grep -Fc '# ci-up' "$HOME/.zshrc") == 1 ]]
+
+# Verify zsh config loads cleanly if zsh is installed.
+if command -v zsh >/dev/null 2>&1; then
+  PATH=/usr/bin:/bin:/usr/sbin:/sbin zsh -ic '
+    set -e
+    [[ $CI_UP_TEST == untouched && $path[1] == "$HOME/.local/bin" ]]
+    [[ $aliases[gst] == "git status" && $aliases[gd] == "git diff" && $aliases[gco] == "git checkout" ]]
+    (( $+functions[gcm] && $+functions[ggpush] ))
+    [[ $HISTFILE == "$HOME/.zsh_history" && $HISTSIZE == 300000 && $SAVEHIST == 250000 ]]
+  '
+fi
+
+# 8. Exercise runners/setup-arc.sh and runners/mount-nvme.sh in --dry-run mode.
+arc_out=$(/bin/bash "$ROOT/runners/setup-arc.sh" \
+  --url https://github.com/example-org/example-repo \
+  --name fast-ci \
+  --max-runners 16 \
+  --data-dir /srv/ci \
+  --registry-mirror http://10.43.0.1:5000 \
+  --dry-run)
+[[ $arc_out == *'githubConfigUrl: "https://github.com/example-org/example-repo"'* &&
+   $arc_out == *'maxRunners: 16'* &&
+   $arc_out == *'type: "dind"'* &&
+   $arc_out == *'--registry-mirror=http://10.43.0.1:5000'* &&
+   $arc_out == *'path: "/srv/ci/cache/pnpm"'* ]]
+
+rc=0
+/bin/bash "$ROOT/runners/setup-arc.sh" --url https://example.com/bad --dry-run >/dev/null 2>&1 || rc=$?
+[[ $rc == 64 ]]
+
+nvme_out=$(/bin/bash "$ROOT/runners/mount-nvme.sh" --device /dev/nvme1n1 --mount /srv/ci)
+[[ $nvme_out == *'Dry run'* && $nvme_out == *'mkfs.xfs -m reflink=1,crc=1 /dev/nvme1n1'* ]]
+
+rc=0
+/bin/bash "$ROOT/runners/mount-nvme.sh" --device not-a-dev >/dev/null 2>&1 || rc=$?
+[[ $rc == 64 ]]
+
+# 9. Verify GitHub credential helper logic offline.
+(
+  export GH_SETUP_LOG="$scratch/gh-setup.log" GH_TEST_SIGNED=0
+  mkdir -p "$scratch/fakebin"
+  cat > "$scratch/fakebin/gh" <<'EOF'
+#!/bin/sh
+case "$*" in
+  'auth status --hostname github.com') [ "$GH_TEST_SIGNED" = 1 ] ;;
+  'auth setup-git --hostname github.com') printf '%s\n' "$*" >> "$GH_SETUP_LOG" ;;
+  *) exit 64 ;;
+esac
+EOF
+  chmod +x "$scratch/fakebin/gh"
+  msg=$(PATH="$scratch/fakebin:$PATH" configure_github_credentials)
+  [[ $msg == *'gh auth login --hostname github.com --git-protocol https'* && ! -e $GH_SETUP_LOG ]]
+  GH_TEST_SIGNED=1
+  PATH="$scratch/fakebin:$PATH" configure_github_credentials >/dev/null
+  grep -Fxq 'auth setup-git --hostname github.com' "$GH_SETUP_LOG"
+)
+
+printf 'ci-up smoke checks passed\n'

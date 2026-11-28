@@ -1,0 +1,153 @@
+# Read-only diagnostics for ci-up. Never modifies host state or runs network calls.
+doctor_ok() { printf 'OK    %s\n' "$*"; }
+doctor_info() { printf 'INFO  %s\n' "$*"; }
+doctor_issue() {
+  printf 'CHECK %s\n' "$*"
+  DOCTOR_ISSUES=$((DOCTOR_ISSUES + 1))
+}
+
+doctor_cmd() {
+  local label=$1 cmd=$2 path
+  if path=$(command -v "$cmd" 2>/dev/null); then
+    doctor_ok "$label: $path"
+  else
+    doctor_issue "$label: '$cmd' not found on PATH"
+  fi
+}
+
+doctor_file() {
+  local label=$1 path=$2 mode=$3
+  if { [[ $mode == executable && -f $path && -x $path ]] ||
+       [[ $mode == readable && -f $path && -r $path ]] ||
+       [[ $mode == directory && -d $path ]]; }; then
+    doctor_ok "$label: $path"
+  else
+    doctor_issue "$label: expected $path"
+  fi
+}
+
+doctor_os() {
+  local os arch pretty mem_gb cores
+  os=$(uname -s)
+  arch=$(uname -m)
+  if [[ $os != Linux ]]; then
+    doctor_issue "OS: $os ($arch) — ci-up targets Ubuntu 24.04+ Linux"
+    return
+  fi
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    pretty=$(source /etc/os-release && printf '%s' "${PRETTY_NAME:-Linux}")
+    doctor_ok "OS: $pretty ($arch)"
+  else
+    doctor_issue 'OS: /etc/os-release missing'
+  fi
+  cores=$(nproc 2>/dev/null || printf '?')
+  mem_gb=$(awk '/^MemTotal:/ {printf "%.0f", $2/1048576}' /proc/meminfo 2>/dev/null || printf '?')
+  doctor_info "Hardware: ${cores} logical CPUs, ${mem_gb} GiB RAM"
+}
+
+doctor_shell() {
+  local zsh_path current rc=${ZDOTDIR:-$HOME}/.zshrc managed=$HOME/.config/ci-up/zshrc.zsh
+  zsh_path=$(command -v zsh 2>/dev/null || true)
+  current=$(read_login_shell 2>/dev/null || true)
+  if [[ -n $zsh_path && $current == "$zsh_path" ]]; then
+    doctor_ok "Login shell: $current"
+  else
+    doctor_issue "Login shell: ${current:-unknown} (expected ${zsh_path:-/usr/bin/zsh})"
+  fi
+  if [[ -f $rc ]] && grep -Fqx -- "$ZSH_LOADER" "$rc" &&
+     cmp -s "$ROOT/config/zshrc.zsh" "$managed"; then
+    doctor_ok 'Managed zsh config: loader and config match ci-up'
+  else
+    doctor_issue 'Managed zsh config: loader or config missing or different'
+  fi
+}
+
+doctor_tools_and_runtimes() {
+  local bin=$HOME/.local/bin tool
+  export PATH="$bin:$HOME/.bun/bin:$PATH"
+  for tool in git gh rg jq fzf tmux btop psql; do
+    doctor_cmd "$tool" "$tool"
+  done
+  doctor_file nvm "${NVM_DIR:-$HOME/.nvm}/nvm.sh" readable
+  doctor_file fx "$bin/fx" executable
+  doctor_file uv "$bin/uv" executable
+  doctor_file uvx "$bin/uvx" executable
+  doctor_cmd node node
+  doctor_cmd pnpm pnpm
+  doctor_cmd bun bun
+  if [[ -f /etc/ld.so.cache ]] && command -v ldconfig >/dev/null 2>&1; then
+    if ldconfig -p 2>/dev/null | grep -Fq 'libmagic.so.1'; then
+      doctor_ok 'Native library: libmagic.so.1 present'
+    else
+      doctor_issue 'Native library: libmagic.so.1 missing (install libmagic1)'
+    fi
+  fi
+}
+
+doctor_system_tuning() {
+  doctor_file 'CI sysctl drop-in' /etc/sysctl.d/99-ci-up.conf readable
+  doctor_file 'CI limits drop-in' /etc/security/limits.d/99-ci-up-limits.conf readable
+  if [[ -r /proc/sys/fs/inotify/max_user_watches ]]; then
+    local watches
+    watches=$(< /proc/sys/fs/inotify/max_user_watches)
+    if (( watches >= 524288 )); then
+      doctor_ok "inotify max_user_watches: $watches"
+    else
+      doctor_issue "inotify max_user_watches: $watches (expected >= 524288)"
+    fi
+  fi
+}
+
+doctor_services() {
+  doctor_cmd docker docker
+  if command -v docker >/dev/null 2>&1; then
+    if [[ -S /var/run/docker.sock ]]; then
+      doctor_ok 'Docker socket: /var/run/docker.sock present'
+    else
+      doctor_issue 'Docker socket: /var/run/docker.sock not found'
+    fi
+    doctor_file 'Docker daemon config' /etc/docker/daemon.json readable
+  fi
+
+  doctor_cmd tailscale tailscale
+  if command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active --quiet tailscaled 2>/dev/null; then
+      doctor_ok 'tailscaled service: active'
+    else
+      doctor_issue 'tailscaled service: inactive'
+    fi
+  fi
+
+  if command -v k3s >/dev/null 2>&1; then
+    doctor_ok "k3s: $(command -v k3s)"
+    doctor_cmd helm helm
+  else
+    doctor_info 'k3s: not installed (optional; rerun bootstrap.sh with --with-k3s for ARC)'
+  fi
+}
+
+doctor_storage() {
+  local sub avail
+  doctor_file "CI data dir ($DATA_DIR)" "$DATA_DIR" directory
+  for sub in pnpm uv playwright toolcache; do
+    doctor_file "CI cache ($sub)" "$DATA_DIR/cache/$sub" directory
+  done
+  if [[ -d $DATA_DIR ]]; then
+    avail=$(df -h "$DATA_DIR" 2>/dev/null | awk 'NR==2 {print $4 " free on " $1 " (" $5 " used)"}')
+    [[ -n $avail ]] && doctor_info "Storage ($DATA_DIR): $avail"
+  fi
+}
+
+run_doctor() {
+  local DOCTOR_ISSUES=0
+  printf 'ci-up doctor (local read-only checks)\n\n'
+  doctor_os
+  doctor_shell
+  doctor_tools_and_runtimes
+  doctor_system_tuning
+  doctor_services
+  doctor_storage
+  printf '\n%d item(s) to review. No changes made.\n' "$DOCTOR_ISSUES"
+  (( DOCTOR_ISSUES == 0 ))
+}

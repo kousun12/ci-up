@@ -1,0 +1,217 @@
+# Sourced by bootstrap.sh (APT vendor repos, Docker, Tailscale, runtimes, and k3s).
+
+download() {
+  curl -q --proto '=https' --proto-redir '=https' --fail --silent --show-error \
+    --location --retry 2 --connect-timeout 15 --max-time 600 -o "$2" "$1"
+}
+
+install_archive() (
+  local url=$1 name=$2 dest=$3 entry=$4 stage
+  if [[ -r $dest/$entry ]]; then
+    printf 'Keeping existing %s\n' "$dest"
+    return
+  fi
+  [[ ! -e $dest && ! -L $dest ]] || { warn "Refusing to overwrite $dest"; return 1; }
+  mkdir -p "${dest%/*}"
+  stage=$(mktemp -d "${dest%/*}/.ci-up.XXXXXXXX")
+  trap 'rm -rf -- "$stage"' EXIT
+  download "$url" "$stage/release.tar.gz"
+  tar -xzf "$stage/release.tar.gz" -C "$stage"
+  [[ -r $stage/$name/$entry ]] || { warn "Missing $entry in $url"; return 1; }
+  mv -n "$stage/$name" "$dest"
+  [[ ! -e $stage/$name ]] || { warn "Destination appeared during install: $dest"; return 1; }
+)
+
+install_github_cli() {
+  if command -v gh >/dev/null 2>&1; then
+    printf 'Keeping existing gh (%s)\n' "$(gh --version | head -n 1)"
+    return
+  fi
+  printf 'Installing GitHub CLI (gh)...\n'
+  local keyring=/etc/apt/keyrings/githubcli-archive-keyring.gpg
+  local arch
+  arch=$(dpkg --print-architecture)
+  run_root mkdir -p /etc/apt/keyrings
+  download https://cli.github.com/packages/githubcli-archive-keyring.gpg "$WORK/gh.gpg"
+  run_root install -m 644 "$WORK/gh.gpg" "$keyring"
+  printf 'deb [arch=%s signed-by=%s] https://cli.github.com/packages stable main\n' "$arch" "$keyring" |
+    run_root tee /etc/apt/sources.list.d/github-cli.list >/dev/null
+  APT_UPDATED=0
+  apt_install gh
+}
+
+install_tailscale() {
+  if command -v tailscale >/dev/null 2>&1; then
+    printf 'Keeping existing Tailscale (%s)\n' "$(tailscale version | head -n 1)"
+    return
+  fi
+  printf 'Installing Tailscale...\n'
+  local codename keyring=/usr/share/keyrings/tailscale-archive-keyring.gpg
+  codename=$(ubuntu_codename)
+  download "https://pkgs.tailscale.com/stable/ubuntu/$codename.noarmor.gpg" "$WORK/tailscale.gpg"
+  run_root install -m 644 "$WORK/tailscale.gpg" "$keyring"
+  download "https://pkgs.tailscale.com/stable/ubuntu/$codename.tailscale-keyring.list" "$WORK/tailscale.list"
+  run_root install -m 644 "$WORK/tailscale.list" /etc/apt/sources.list.d/tailscale.list
+  APT_UPDATED=0
+  apt_install tailscale
+  run_root systemctl enable --now tailscaled >/dev/null 2>&1 || true
+}
+
+install_docker() {
+  if ! command -v docker >/dev/null 2>&1; then
+    printf 'Installing Docker Engine, Buildx, and Compose...\n'
+    local codename arch keyring=/etc/apt/keyrings/docker.asc
+    codename=$(ubuntu_codename)
+    arch=$(dpkg --print-architecture)
+    run_root mkdir -p /etc/apt/keyrings
+    download https://download.docker.com/linux/ubuntu/gpg "$WORK/docker.asc"
+    run_root install -m 644 "$WORK/docker.asc" "$keyring"
+    printf 'deb [arch=%s signed-by=%s] https://download.docker.com/linux/ubuntu %s stable\n' \
+      "$arch" "$keyring" "$codename" |
+      run_root tee /etc/apt/sources.list.d/docker.list >/dev/null
+    APT_UPDATED=0
+    apt_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  else
+    printf 'Keeping existing Docker (%s)\n' "$(docker --version)"
+  fi
+
+  local daemon_dst=/etc/docker/daemon.json backup
+  run_root mkdir -p /etc/docker
+  if [[ ! -f $daemon_dst ]]; then
+    run_root install -m 644 "$ROOT/config/docker-daemon.json" "$daemon_dst"
+    run_root systemctl enable --now docker >/dev/null 2>&1 || true
+    run_root systemctl restart docker
+  elif ! cmp -s "$ROOT/config/docker-daemon.json" "$daemon_dst"; then
+    backup=$(mktemp "$WORK/docker-daemon.backup.XXXXXX")
+    run_root cp -p "$daemon_dst" "$backup"
+    warn "Existing $daemon_dst differs from ci-up default; keeping existing config unchanged."
+  fi
+
+  if (( EUID != 0 )) && ! id -nG "$(id -un)" | grep -qw docker; then
+    printf 'Adding %s to the docker group...\n' "$(id -un)"
+    run_root usermod -aG docker "$(id -un)"
+  fi
+  run_root systemctl enable --now docker >/dev/null 2>&1 || true
+}
+
+install_user_cli_tools() {
+  local bin=$HOME/.local/bin highlight_version=0.8.0
+  mkdir -p "$bin"
+  export PATH="$bin:$PATH"
+
+  install_archive \
+    "https://codeload.github.com/zsh-users/zsh-syntax-highlighting/tar.gz/refs/tags/$highlight_version" \
+    "zsh-syntax-highlighting-$highlight_version" \
+    "$HOME/.local/share/zsh/plugins/zsh-syntax-highlighting" \
+    zsh-syntax-highlighting.zsh
+
+  if [[ ! -x $bin/uv || ! -x $bin/uvx ]]; then
+    printf 'Installing uv and uvx...\n'
+    download https://astral.sh/uv/install.sh "$WORK/uv.sh"
+    UV_INSTALL_DIR="$bin" UV_NO_MODIFY_PATH=1 /bin/sh "$WORK/uv.sh"
+  else
+    printf 'Keeping existing uv (%s)\n' "$("$bin/uv" --version)"
+  fi
+
+  if [[ ! -x $bin/fx ]]; then
+    printf 'Installing fx...\n'
+    download https://fx.sh/setup.sh "$WORK/fx.sh"
+    FX_INSTALL_DIR="$bin" /bin/bash "$WORK/fx.sh"
+  else
+    printf 'Keeping existing fx (%s)\n' "$("$bin/fx" --version)"
+  fi
+}
+
+install_runtimes() {
+  local nvm_version=0.41.0 nvm_dir=${NVM_DIR:-$HOME/.nvm} bin=$HOME/.local/bin
+  local node_ver py_ver node_bin tool
+  mkdir -p "$bin"
+
+  install_archive \
+    "https://codeload.github.com/nvm-sh/nvm/tar.gz/refs/tags/v$nvm_version" \
+    "nvm-$nvm_version" \
+    "$nvm_dir" \
+    nvm.sh
+
+  printf 'Installing Node versions (%s; default %s) and pnpm@%s...\n' \
+    "$CI_NODE_VERSIONS" "$CI_NODE_DEFAULT" "$CI_PNPM_VERSION"
+  # Run nvm in a subshell because nvm.sh is not nounset-clean.
+  (
+    set +u
+    export NVM_DIR=$nvm_dir
+    # shellcheck source=/dev/null
+    source "$nvm_dir/nvm.sh"
+    for node_ver in $CI_NODE_VERSIONS; do
+      nvm install "$node_ver"
+    done
+    nvm alias default "$CI_NODE_DEFAULT"
+    nvm use "$CI_NODE_DEFAULT"
+    # Install pnpm via npm directly because Node 26+ no longer bundles Corepack.
+    if ! command -v pnpm >/dev/null 2>&1 || [[ $(pnpm --version) != "$CI_PNPM_VERSION" ]]; then
+      npm install -g "pnpm@$CI_PNPM_VERSION"
+    fi
+  )
+
+  # Expose the default Node/pnpm shims on ~/.local/bin for non-interactive shells.
+  node_bin=$(
+    set +u
+    export NVM_DIR=$nvm_dir
+    # shellcheck source=/dev/null
+    source "$nvm_dir/nvm.sh" --no-use
+    nvm which default 2>/dev/null || true
+  )
+  if [[ -n $node_bin && -x $node_bin ]]; then
+    node_bin=${node_bin%/*}
+    for tool in node npm npx pnpm; do
+      if [[ -x $node_bin/$tool ]]; then
+        ln -sf "$node_bin/$tool" "$bin/$tool"
+      fi
+    done
+  fi
+
+  if [[ ! -x $HOME/.bun/bin/bun ]]; then
+    printf 'Installing Bun %s...\n' "$CI_BUN_VERSION"
+    download https://bun.sh/install "$WORK/bun-install.sh"
+    BUN_INSTALL="$HOME/.bun" /bin/bash "$WORK/bun-install.sh" "bun-v$CI_BUN_VERSION"
+  else
+    printf 'Keeping existing Bun (%s)\n' "$("$HOME/.bun/bin/bun" --version)"
+  fi
+  if [[ -x $HOME/.bun/bin/bun ]]; then
+    ln -sf "$HOME/.bun/bin/bun" "$bin/bun"
+    [[ -x $HOME/.bun/bin/bunx ]] && ln -sf "$HOME/.bun/bin/bunx" "$bin/bunx"
+  fi
+
+  if [[ -x $bin/uv ]]; then
+    printf 'Installing Python runtimes (%s) via uv...\n' "$CI_PYTHON_VERSIONS"
+    for py_ver in $CI_PYTHON_VERSIONS; do
+      "$bin/uv" python install "$py_ver"
+    done
+  fi
+}
+
+install_k3s_and_helm() {
+  if ! command -v k3s >/dev/null 2>&1; then
+    printf 'Installing single-node k3s (without Traefik)...\n'
+    download https://get.k3s.io "$WORK/k3s-install.sh"
+    run_root env INSTALL_K3S_EXEC='server --disable=traefik --write-kubeconfig-mode=644' \
+      /bin/sh "$WORK/k3s-install.sh"
+  else
+    printf 'Keeping existing k3s (%s)\n' "$(k3s --version | head -n 1)"
+  fi
+
+  if [[ -r /etc/rancher/k3s/k3s.yaml ]]; then
+    mkdir -p "$HOME/.kube"
+    if [[ ! -e $HOME/.kube/config ]]; then
+      cp /etc/rancher/k3s/k3s.yaml "$HOME/.kube/config"
+      chmod 600 "$HOME/.kube/config"
+    fi
+  fi
+
+  if ! command -v helm >/dev/null 2>&1; then
+    printf 'Installing Helm 3...\n'
+    download https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 "$WORK/get-helm-3.sh"
+    run_root /bin/bash "$WORK/get-helm-3.sh"
+  else
+    printf 'Keeping existing helm (%s)\n' "$(helm version --short)"
+  fi
+}
