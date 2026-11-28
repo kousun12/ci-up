@@ -267,8 +267,10 @@ install_prune_timer() {
   local health_bin=/usr/local/sbin/ci-up-health
   local svc=/etc/systemd/system/ci-up-prune.service
   local timer=/etc/systemd/system/ci-up-prune.timer
+  local health_svc=/etc/systemd/system/ci-up-health.service
+  local health_timer=/etc/systemd/system/ci-up-health.timer
 
-  printf 'Installing weekly cache-pruning timer and health check (%s)...\n' "$data_dir"
+  printf 'Installing cache-pruning and health-check timers (%s)...\n' "$data_dir"
   run_root install -m 755 "$ROOT/runners/prune-caches.sh" "$prune_bin"
   run_root install -m 755 "$ROOT/runners/check-health.sh" "$health_bin"
 
@@ -295,8 +297,33 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
+  run_root tee "$health_svc" >/dev/null <<EOF
+[Unit]
+Description=Check ci-up disk and CI service health
+After=network-online.target
+
+[Service]
+Type=oneshot
+StateDirectory=ci-up
+ExecStart=${health_bin} --data-dir ${data_dir} --state-file /var/lib/ci-up/health.state
+EOF
+
+  run_root tee "$health_timer" >/dev/null <<'EOF'
+[Unit]
+Description=Run ci-up disk and service health check every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=60
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+EOF
+
   if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     run_root systemctl daemon-reload
     run_root systemctl enable --now ci-up-prune.timer >/dev/null
+    run_root systemctl enable --now ci-up-health.timer >/dev/null
   fi
 }

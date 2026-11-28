@@ -126,7 +126,7 @@ if (( DRY_RUN )); then
     printf '%s\n' '• Install single-node k3s (without Traefik) and Helm for GitHub Actions Runner Controller (ARC).'
   fi
   if (( ! SKIP_PRUNE_TIMER )); then
-    printf '• Install weekly systemd cache-pruning timer (ci-up-prune.timer) and health check script for %s.\n' "$DATA_DIR"
+    printf '• Install systemd cache-pruning (ci-up-prune.timer) and 15-minute health-check (ci-up-health.timer) timers for %s.\n' "$DATA_DIR"
   fi
   if [[ -n $HOSTNAME_TARGET ]]; then
     printf '• Set system hostname and Tailscale hostname (if signed in) to %s.\n' "$HOSTNAME_TARGET"

@@ -183,6 +183,62 @@ rc=0
 health_fail=$(CI_ALERT_WEBHOOK_URL=https://example.invalid/hook /bin/bash "$ROOT/runners/check-health.sh" --data-dir "$scratch/missing" --dry-run 2>&1) || rc=$?
 [[ $rc == 1 && $health_fail == *'does not exist'* && $health_fail == *'Would POST to webhook'* ]]
 
+# Exercise state-transition alerting (healthy -> unhealthy fires once, suppresses repeat, resets on recovery, retries on failure, and sends bearer token via stdin).
+(
+  state_file="$scratch/state/health.state"
+  alerts_env="$scratch/alerts.env"
+  curl_log="$scratch/curl.log"
+  curl_stdin="$scratch/curl.stdin"
+  printf 'CI_ALERT_WEBHOOK_URL=https://example.invalid/hook\nCI_ALERT_WEBHOOK_TOKEN=fixture-secret-token\n' > "$alerts_env"
+  mkdir -p "$scratch/healthbin"
+  cat > "$scratch/healthbin/curl" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$CURL_LOG"
+cat >> "$CURL_STDIN"
+[ "${CURL_FAIL:-0}" = 0 ]
+EOF
+  chmod +x "$scratch/healthbin/curl"
+
+  # 1. Healthy run records healthy state and posts nothing.
+  PATH="$scratch/healthbin:$PATH" CURL_LOG="$curl_log" CURL_STDIN="$curl_stdin" \
+    /bin/bash "$ROOT/runners/check-health.sh" --data-dir "$scratch/ci" --disk-threshold 99 --alerts-env "$alerts_env" --state-file "$state_file" >/dev/null
+  [[ $(< "$state_file") == healthy && ! -e $curl_log ]]
+
+  # 2. Transient webhook delivery failure keeps state healthy so next run retries.
+  rc=0
+  PATH="$scratch/healthbin:$PATH" CURL_LOG="$curl_log" CURL_STDIN="$curl_stdin" CURL_FAIL=1 \
+    /bin/bash "$ROOT/runners/check-health.sh" --data-dir "$scratch/missing" --alerts-env "$alerts_env" --state-file "$state_file" >/dev/null 2>&1 || rc=$?
+  [[ $rc == 1 && $(< "$state_file") == healthy && $(wc -l < "$curl_log") -eq 1 ]]
+
+  # 3. Successful delivery on healthy -> unhealthy transitions state to unhealthy and passes token via stdin, not argv.
+  rc=0
+  PATH="$scratch/healthbin:$PATH" CURL_LOG="$curl_log" CURL_STDIN="$curl_stdin" CURL_FAIL=0 \
+    /bin/bash "$ROOT/runners/check-health.sh" --data-dir "$scratch/missing" --alerts-env "$alerts_env" --state-file "$state_file" >/dev/null 2>&1 || rc=$?
+  [[ $rc == 1 && $(< "$state_file") == unhealthy && $(wc -l < "$curl_log") -eq 2 ]]
+  if grep -Fq 'fixture-secret-token' "$curl_log"; then
+    printf 'Expected bearer token to be omitted from curl argv\n' >&2
+    exit 1
+  fi
+  grep -Fq 'header = "Authorization: Bearer fixture-secret-token"' "$curl_stdin"
+
+  # 4. Subsequent unhealthy check suppresses repeat alert.
+  rc=0
+  PATH="$scratch/healthbin:$PATH" CURL_LOG="$curl_log" CURL_STDIN="$curl_stdin" \
+    /bin/bash "$ROOT/runners/check-health.sh" --data-dir "$scratch/missing" --alerts-env "$alerts_env" --state-file "$state_file" >/dev/null 2>&1 || rc=$?
+  [[ $rc == 1 && $(< "$state_file") == unhealthy && $(wc -l < "$curl_log") -eq 2 ]]
+
+  # 5. Recovery resets state to healthy without alerting.
+  PATH="$scratch/healthbin:$PATH" CURL_LOG="$curl_log" CURL_STDIN="$curl_stdin" \
+    /bin/bash "$ROOT/runners/check-health.sh" --data-dir "$scratch/ci" --disk-threshold 99 --alerts-env "$alerts_env" --state-file "$state_file" >/dev/null
+  [[ $(< "$state_file") == healthy && $(wc -l < "$curl_log") -eq 2 ]]
+
+  # 6. Next healthy -> unhealthy transition fires a fresh alert.
+  rc=0
+  PATH="$scratch/healthbin:$PATH" CURL_LOG="$curl_log" CURL_STDIN="$curl_stdin" \
+    /bin/bash "$ROOT/runners/check-health.sh" --data-dir "$scratch/missing" --alerts-env "$alerts_env" --state-file "$state_file" >/dev/null 2>&1 || rc=$?
+  [[ $rc == 1 && $(< "$state_file") == unhealthy && $(wc -l < "$curl_log") -eq 3 ]]
+)
+
 img_out=$(/bin/bash "$ROOT/runners/build-runner-image.sh" --tag ci-runner:test --dry-run)
 [[ $img_out == *'docker build'* && $img_out == *'ci-runner:test'* && $img_out == *'k3s ctr images import -'* ]]
 

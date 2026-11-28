@@ -154,16 +154,19 @@ export GITHUB_PAT=ghp_...
 
 ## Weekly cache pruning and health checks
 
-`bootstrap.sh` installs `/usr/local/sbin/ci-up-prune` and enables `ci-up-prune.timer` (weekly Sunday 04:00 UTC with 15m jitter) to keep `/srv/ci` clean without deleting pre-baked `ci-runner:local` images:
+`bootstrap.sh` installs `/usr/local/sbin/ci-up-prune` + `ci-up-prune.timer` (weekly Sunday 04:00 UTC with 15m jitter) and `/usr/local/sbin/ci-up-health` + `ci-up-health.timer` (every 15 minutes with 60s jitter) to keep `/srv/ci` clean without deleting pre-baked `ci-runner:local` images and alert on host issues:
 
 - Prunes `pnpm` store, `uv` cache, stale `.next/cache` tarballs (>14 days) and `.partial.*` files (>1 day), stale `/srv/ci/work` entries (>7 days), unused Docker images/build cache (>7 days), and untagged `<none>` k3s containerd layers.
-- Preview or run manually anytime:
+- Preview or run pruning manually anytime:
   ```sh
   ./runners/prune-caches.sh --dry-run
   sudo systemctl start ci-up-prune.service
   ```
-- Run a disk/service health check (exits `1` if `/srv/ci` >= 75% or Docker/Tailscale/k3s is inactive; optionally POSTs `{"text": "..."}` to `CI_ALERT_WEBHOOK_URL` from `/etc/ci-up/alerts.env`):
+- Health checks exit `1` if `/srv/ci` >= 75% or Docker/Tailscale/k3s is inactive. With `--state-file /var/lib/ci-up/health.state` (used by `ci-up-health.timer`), alerts fire only on **healthy → unhealthy** transitions and retry if webhook delivery fails:
   ```sh
+  # Optional webhook config (chmod 600):
+  #   CI_ALERT_WEBHOOK_URL=https://...
+  #   CI_ALERT_WEBHOOK_TOKEN=...   # optional Bearer token
   ./runners/check-health.sh --dry-run
   ```
 

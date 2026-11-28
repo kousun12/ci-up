@@ -150,6 +150,24 @@ doctor_services() {
   else
     doctor_info 'Cache prune script: /usr/local/sbin/ci-up-prune not installed'
   fi
+
+  if [[ -x /usr/local/sbin/ci-up-health ]]; then
+    doctor_ok 'Health check script: /usr/local/sbin/ci-up-health'
+    if command -v systemctl >/dev/null 2>&1; then
+      if systemctl is-enabled --quiet ci-up-health.timer 2>/dev/null; then
+        doctor_ok 'Health check timer: ci-up-health.timer enabled'
+      else
+        doctor_issue 'Health check timer: ci-up-health.timer not enabled'
+      fi
+    fi
+    if [[ -r /etc/ci-up/alerts.env ]]; then
+      doctor_ok 'Health alert webhook config: /etc/ci-up/alerts.env present'
+    else
+      doctor_info 'Health alert webhook config: /etc/ci-up/alerts.env not configured (optional)'
+    fi
+  else
+    doctor_info 'Health check script: /usr/local/sbin/ci-up-health not installed'
+  fi
 }
 
 doctor_storage() {
