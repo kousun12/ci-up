@@ -1,8 +1,23 @@
-# Git shortcuts shared by Bash and zsh.
+# Git and shell shortcuts shared by Bash and zsh.
 alias gst='git status'
 alias gd='git diff'
+alias gdc='git diff --cached'
 alias gco='git checkout'
+alias grhh='git reset --hard @'
+alias gg='git grep -i'
 alias glog='git log --oneline --pretty=format:"%C(green bold dim)%h%Creset %C(auto)%d %C(cyan bold)%an%Creset %s %C(blue bold)(%cr)%Creset" --decorate --abbrev-commit --date=relative'
+alias glast='git for-each-ref --count=40 --sort=-committerdate refs/heads/ --format="%(refname:short)" | fzf'
+alias c='git commit -m'
+alias ca='git commit -am'
+alias dk='docker compose'
+alias cgrep='grep --color=always'
+
+# Interactive checkout of a recently updated local branch.
+gcl() {
+  local branch
+  branch=$(git for-each-ref --count=40 --sort=-committerdate refs/heads/ --format="%(refname:short)" | fzf) || return
+  [[ -n $branch ]] && git checkout "$branch"
+}
 
 # Switch to the repo's default branch without needing Oh My Zsh.
 gcm() {
@@ -33,4 +48,463 @@ ggpush() {
     return 1
   fi
   command git push origin "$branch" "$@"
+}
+
+# up: fetch, sync the current branch (autostash), fast-forward other branches,
+# and delete local branches whose PR merged. Prints only what changed.
+unalias up 2>/dev/null || true
+
+_up_default_branch() {
+  local ref
+  ref="$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || true)"
+  if [[ -n "$ref" ]]; then
+    echo "${ref#origin/}"
+  elif ! git show-ref --verify --quiet refs/remotes/origin/main && git show-ref --verify --quiet refs/remotes/origin/master; then
+    echo master
+  else
+    echo main
+  fi
+}
+
+_up_has() { [[ $'\n'"$1"$'\n' == *$'\n'"$2"$'\n'* ]]; }
+
+# Change directories without firing zsh chpwd hooks (such as ls or nvmrc).
+_up_cd() {
+  if [[ -n "${ZSH_VERSION:-}" ]]; then
+    builtin cd -q -- "$1" || return
+  else
+    builtin cd -- "$1" || return
+  fi
+}
+
+# Run a git command quietly; surface its output only on failure or autostash conflicts.
+_up_quiet() {
+  local out rc=0
+  out="$("$@" 2>&1)" || rc=$?
+  [[ $rc != 0 || "$out" == *onflict* ]] && printf '%s\n' "$out" >&2
+  return "$rc"
+}
+
+# A branch can opt into keeping its upstream's copy of each autostash conflict.
+_up_autostash() (
+  local branch="$1" upstream="$2" target file out rc=0 old staged merged
+  local -a conflicts=()
+  shift 2
+  if [[ "$(git config --get "branch.$branch.upConflictSource" 2>/dev/null || true)" != "$upstream" ]]; then
+    _up_quiet "$@" "$upstream"
+    return $?
+  fi
+
+  _up_cd "$(git rev-parse --show-toplevel)" || return 1
+  target="$(git rev-parse --verify "$upstream^{commit}")" || return 1
+  old="$(git rev-parse HEAD)" || return 1
+  staged="$(git write-tree)" || return 1
+  out="$("$@" "$target" 2>&1)" || rc=$?
+  if (( rc != 0 )) || git diff --quiet --diff-filter=U; then
+    [[ $rc != 0 || "$out" == *onflict* ]] && printf '%s\n' "$out" >&2
+    return "$rc"
+  fi
+
+  # A successful merge/rebase may still leave conflicts from applying its stash.
+  while IFS= read -r -d '' file; do
+    conflicts+=("$file")
+    if git cat-file -e "$target:$file" 2>/dev/null; then
+      git --literal-pathspecs restore --source="$target" --staged --worktree -- "$file" || return 1
+    else
+      git --literal-pathspecs rm --quiet --force -- "$file" || return 1
+    fi
+  done < <(git diff --name-only --diff-filter=U -z)
+
+  # Stash conflicts stage unrelated edits. Rebuild the pre-pull staging on HEAD.
+  {
+    IFS= read -r -d '' merged || return 1
+    while IFS= read -r -d '' file; do conflicts+=("$file"); done
+  } < <(git merge-tree --write-tree --name-only --no-messages -z --merge-base="$old" HEAD "$staged")
+  git restore --source="$merged" --staged -- . || return 1
+  git --literal-pathspecs reset --quiet HEAD -- "${conflicts[@]}" || return 1
+  echo "$branch: used $upstream for conflicted files. Git kept the autostash."
+)
+
+_up_busy() {
+  local gd p
+  if [[ -n "${1:-}" ]]; then
+    gd="$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null)" || return 1
+  else
+    gd="$(git rev-parse --absolute-git-dir 2>/dev/null)" || return 1
+  fi
+  for p in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD; do
+    [[ -e "$gd/$p" ]] && return 0
+  done
+  return 1
+}
+
+# Parse `git worktree list --porcelain` once into `branch<TAB>locked<TAB>path` lines.
+_up_worktree_map() {
+  local line wt='' br='' locked=0
+  while IFS= read -r line; do
+    case "$line" in
+      'worktree '*) wt="${line#worktree }"; br=''; locked=0 ;;
+      'branch refs/heads/'*) br="${line#branch refs/heads/}" ;;
+      locked|locked\ *|prunable|prunable\ *) locked=1 ;;
+      '')
+        if [[ -n "$wt" && -n "$br" ]]; then
+          printf '%s\t%s\t%s\n' "$br" "$locked" "$wt"
+        fi
+        wt=''; br=''; locked=0 ;;
+    esac
+  done <<< "$(git worktree list --porcelain)"$'\n'
+}
+
+_up_worktree_for() {
+  local wt_map="$1" target="$2" br locked wt
+  while IFS=$'\t' read -r br locked wt; do
+    if [[ "$br" == "$target" ]]; then
+      printf '%s\t%s\n' "$locked" "$wt"
+      return 0
+    fi
+  done <<< "$wt_map"
+  return 1
+}
+
+# Query at most 20 commit heads per request. Do not cache negative results: a PR
+# can merge later without its head changing. Keep gh's errors visible for diagnosis.
+_up_merged_prs() {
+  local query="$1" remote host repo owner name
+  remote="$(git remote get-url origin)" || return 1
+  case "$remote" in
+    https://*|http://*|ssh://*)
+      remote="${remote#*://}"; remote="${remote#*@}"
+      host="${remote%%/*}"; host="${host%%:*}"; repo="${remote#*/}" ;;
+    *@*:*)
+      remote="${remote#*@}"; host="${remote%%:*}"; repo="${remote#*:}" ;;
+    *) return 0 ;;
+  esac
+  repo="${repo%.git}"; repo="${repo%/}"
+  owner="${repo%%/*}"; name="${repo#*/}"
+  # shellcheck disable=SC2016
+  gh api graphql --hostname "$host" -f owner="$owner" -f name="$name" \
+    -f 'query=query($owner:String!,$name:String!){repository(owner:$owner,name:$name){'"$query"'}}' \
+    --jq '.data.repository[] | .associatedPullRequests.nodes[]? | select(.isCrossRepository == false and .state == "MERGED" and .mergeCommit != null) | [.headRefOid, .mergeCommit.oid] | @tsv'
+}
+
+# Check whether a worktree on branch at head is idle and clean (without cd).
+_up_worktree_is_clean() {
+  local wt="$1" branch="$2" head="$3" changes
+  [[ "$(git -C "$wt" symbolic-ref --quiet HEAD 2>/dev/null)" == "refs/heads/$branch" ]] || return 1
+  _up_busy "$wt" && return 1
+  [[ "$(git -C "$wt" rev-parse HEAD 2>/dev/null)" == "$head" ]] || return 1
+  changes="$(git -C "$wt" status --porcelain 2>/dev/null)" || return 1
+  [[ -z "$changes" ]]
+}
+
+# Delete branches whose origin upstream disappeared and whose work reached the
+# default branch, by ancestry or a verified GitHub merge (including squash merges).
+_up_cleanup_merged() (
+  local default_branch="$1" current="$2" checked_out="$3" online="$4"
+  local wt_map="${5:-}" rows="${6:-}"
+  local ancestry query='' merged='' valid_merge_heads='' seen_mc=''
+  local gone_rows='' detach_rows='' kept='' in_worktree=''
+  local branch head upstream track merge_head merge_commit
+  local wt_info wt_locked wt_path out tmp_dir
+  local verified lookup_failed=0 batch_count=0 index=0 gone_idx=0 idx b
+  local -a gh_pids=() wt_pids=() mc_pids=() detach_pids=()
+  local -a local_merge_heads=() to_delete=()
+
+  # A failed fetch cannot establish that a remote branch is still gone.
+  [[ "$online" == 1 ]] || return 0
+  if [[ -n "${ZSH_VERSION:-}" ]]; then
+    # shellcheck disable=SC2039,SC3044
+    setopt localoptions nomonitor nonotify
+  fi
+  set +m 2>/dev/null || true
+
+  if [[ -z "$rows" ]]; then
+    rows="$(git for-each-ref --format='%(refname:short)|%(objectname)|%(upstream:short)|%(upstream:track)' refs/heads)" || return 1
+  fi
+  ancestry="$(git for-each-ref --merged="origin/$default_branch" --format='%(refname:short)' refs/heads)" || return 1
+
+  while IFS='|' read -r branch head upstream track; do
+    [[ "$track" == "[gone]" && "$upstream" == origin/* && "$branch" != "$default_branch" ]] || continue
+    gone_idx=$((gone_idx + 1))
+    gone_rows="${gone_rows}${gone_idx}|${branch}|${head}"$'\n'
+  done <<< "$rows"
+  [[ -n "$gone_rows" ]] || return 0
+
+  if [[ -z "$wt_map" ]]; then
+    wt_map="$(_up_worktree_map)"
+  fi
+
+  tmp_dir="$(mktemp -d)" || return 1
+  trap 'rm -rf "$tmp_dir"' EXIT
+
+  # Launch GitHub GraphQL batches in background (max 20 commit heads per request).
+  if command -v gh >/dev/null 2>&1; then
+    while IFS='|' read -r idx branch head; do
+      [[ -n "$idx" ]] || continue
+      _up_has "$ancestry" "$branch" && continue
+      query="$query c$index:object(oid:\"$head\"){... on Commit{associatedPullRequests(first:20){nodes{headRefOid isCrossRepository state mergeCommit{oid}}}}}"
+      index=$((index + 1))
+      if (( index == 20 )); then
+        batch_count=$((batch_count + 1))
+        (
+          if _up_merged_prs "$query" > "$tmp_dir/gh_$batch_count.out"; then
+            : > "$tmp_dir/gh_$batch_count.ok"
+          fi
+        ) &
+        gh_pids+=("$!")
+        query=''; index=0
+      fi
+    done <<< "$gone_rows"
+    if [[ -n "$query" ]]; then
+      batch_count=$((batch_count + 1))
+      (
+        if _up_merged_prs "$query" > "$tmp_dir/gh_$batch_count.out"; then
+          : > "$tmp_dir/gh_$batch_count.ok"
+        fi
+      ) &
+      gh_pids+=("$!")
+    fi
+  fi
+
+  # Check cleanliness of candidate worktrees in parallel while GitHub responds.
+  while IFS='|' read -r idx branch head; do
+    [[ -n "$idx" ]] || continue
+    [[ "$branch" != "$current" ]] || continue
+    _up_has "$checked_out" "$branch" || continue
+    wt_info="$(_up_worktree_for "$wt_map" "$branch")" || continue
+    IFS=$'\t' read -r wt_locked wt_path <<< "$wt_info"
+    printf '%s\t%s\n' "$wt_locked" "$wt_path" > "$tmp_dir/wtinfo_$idx"
+    (( wt_locked == 0 )) || continue
+    (
+      if _up_worktree_is_clean "$wt_path" "$branch" "$head"; then
+        : > "$tmp_dir/wtclean_$idx"
+      fi
+    ) &
+    wt_pids+=("$!")
+    if (( ${#wt_pids[@]} >= 8 )); then
+      wait "${wt_pids[@]}" || true
+      wt_pids=()
+    fi
+  done <<< "$gone_rows"
+
+  (( ${#wt_pids[@]} > 0 )) && { wait "${wt_pids[@]}" || true; }
+  (( ${#gh_pids[@]} > 0 )) && { wait "${gh_pids[@]}" || true; }
+
+  if (( batch_count > 0 )); then
+    b=1
+    while (( b <= batch_count )); do
+      if [[ -f "$tmp_dir/gh_$b.ok" ]]; then
+        merged="$merged"$'\n'"$(cat "$tmp_dir/gh_$b.out")"
+      else
+        lookup_failed=1
+      fi
+      b=$((b + 1))
+    done
+    (( lookup_failed == 0 )) || echo "GitHub lookup failed for some branches; keeping those without merge evidence." >&2
+  fi
+
+  # Verify each distinct mergeCommit against origin/$default_branch once (in parallel).
+  if [[ -n "$merged" ]]; then
+    while IFS=$'\t' read -r merge_head merge_commit; do
+      [[ -n "$merge_commit" ]] || continue
+      case "$merge_commit" in *[!0-9a-fA-F]*) continue ;; esac
+      _up_has "$seen_mc" "$merge_commit" && continue
+      seen_mc="${seen_mc}${merge_commit}"$'\n'
+      (
+        if git merge-base --is-ancestor "$merge_commit" "origin/$default_branch" 2>/dev/null; then
+          : > "$tmp_dir/mc_$merge_commit"
+        fi
+      ) &
+      mc_pids+=("$!")
+      if (( ${#mc_pids[@]} >= 8 )); then
+        wait "${mc_pids[@]}" || true
+        mc_pids=()
+      fi
+    done <<< "$merged"
+    (( ${#mc_pids[@]} > 0 )) && { wait "${mc_pids[@]}" || true; }
+
+    while IFS=$'\t' read -r merge_head merge_commit; do
+      [[ -n "$merge_head" && -n "$merge_commit" ]] || continue
+      case "$merge_commit" in *[!0-9a-fA-F]*) continue ;; esac
+      [[ -f "$tmp_dir/mc_$merge_commit" ]] || continue
+      _up_has "$valid_merge_heads" "$merge_head" && continue
+      valid_merge_heads="${valid_merge_heads}${merge_head}"$'\n'
+    done <<< "$merged"
+  fi
+
+  # Resolve local commit objects for non-exact ancestry fallback checks.
+  if [[ -n "$valid_merge_heads" ]]; then
+    local obj_type obj_oid
+    while IFS=' ' read -r obj_type obj_oid; do
+      [[ "$obj_type" == "commit" ]] && local_merge_heads+=("$obj_oid")
+    done < <(printf '%s' "$valid_merge_heads" | git cat-file --batch-check='%(objecttype) %(objectname)')
+  fi
+
+  while IFS='|' read -r idx branch head; do
+    [[ -n "$idx" ]] || continue
+    verified=0
+    if _up_has "$ancestry" "$branch" || { [[ -n "$valid_merge_heads" ]] && _up_has "$valid_merge_heads" "$head"; }; then
+      verified=1
+    elif (( ${#local_merge_heads[@]} > 0 )); then
+      if out="$(git rev-list -n 1 "$head" --not "${local_merge_heads[@]}" 2>/dev/null)" && [[ -z "$out" ]]; then
+        verified=1
+      fi
+    fi
+    if [[ "$verified" == 0 ]]; then
+      kept="$kept $branch"
+      continue
+    fi
+    # Another terminal may have advanced a branch while GitHub was queried.
+    [[ "$(git rev-parse --verify "refs/heads/$branch" 2>/dev/null)" == "$head" ]] || continue
+    if [[ "$branch" != "$current" ]] && _up_has "$checked_out" "$branch"; then
+      if [[ ! -f "$tmp_dir/wtclean_$idx" ]]; then
+        in_worktree="$in_worktree $branch"
+        continue
+      fi
+      IFS=$'\t' read -r wt_locked wt_path < "$tmp_dir/wtinfo_$idx"
+      detach_rows="${detach_rows}${idx}|${branch}|${head}"$'\n'
+      (
+        if [[ "$(git -C "$wt_path" symbolic-ref --quiet HEAD 2>/dev/null)" == "refs/heads/$branch" ]] && \
+           [[ "$(git -C "$wt_path" rev-parse HEAD 2>/dev/null)" == "$head" ]] && \
+           git -C "$wt_path" -c core.hooksPath=/dev/null switch --quiet --detach "$head"; then
+          : > "$tmp_dir/detached_$idx"
+        fi
+      ) &
+      detach_pids+=("$!")
+      if (( ${#detach_pids[@]} >= 8 )); then
+        wait "${detach_pids[@]}" || true
+        detach_pids=()
+      fi
+      continue
+    fi
+    if [[ "$branch" == "$current" ]]; then
+      if _up_busy || [[ -n "$(git status --porcelain)" ]] || ! git switch --quiet "$default_branch"; then
+        echo "$branch is merged, but its checkout cannot safely switch to $default_branch; keeping it." >&2
+        continue
+      fi
+      current="$default_branch"
+      echo "$branch is merged; switched to $default_branch."
+    fi
+    to_delete+=("$branch")
+  done <<< "$gone_rows"
+
+  (( ${#detach_pids[@]} > 0 )) && { wait "${detach_pids[@]}" || true; }
+
+  if [[ -n "$detach_rows" ]]; then
+    while IFS='|' read -r idx branch head; do
+      [[ -n "$idx" ]] || continue
+      if [[ -f "$tmp_dir/detached_$idx" ]]; then
+        echo "$branch: left worktree at ${head:0:10} (detached)."
+        to_delete+=("$branch")
+      else
+        in_worktree="$in_worktree $branch"
+      fi
+    done <<< "$detach_rows"
+  fi
+
+  if (( ${#to_delete[@]} > 0 )); then
+    if git branch --quiet -D -- "${to_delete[@]}"; then
+      for branch in "${to_delete[@]}"; do
+        echo "deleted $branch (merged)"
+      done
+    else
+      for branch in "${to_delete[@]}"; do
+        if ! git show-ref --verify --quiet "refs/heads/$branch" || git branch --quiet -D -- "$branch"; then
+          echo "deleted $branch (merged)"
+        fi
+      done
+    fi
+  fi
+
+  [[ -n "$in_worktree" ]] && echo "merged but worktree is locked, dirty, or busy (kept):$in_worktree"
+  [[ -n "$kept" ]] && echo "remote gone, merge not verified (kept):$kept"
+  return 0
+)
+
+_up_report() {
+  local label="$1" old="$2" new="$3" count stat
+  count="$(git rev-list --count "$old..$new")"
+  stat="$(git diff --shortstat "$old" "$new" | sed 's/^ *//')"
+  echo "$label: ${old:0:10}..${new:0:10} +$count commits${stat:+, $stat}"
+}
+
+_up_sync_current() {
+  local branch="$1" upstream ahead behind old new
+  upstream="$(git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null || true)"
+  if [[ -z "$upstream" ]] && git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+    git branch --quiet --set-upstream-to="origin/$branch" "$branch" && upstream="origin/$branch"
+  fi
+  [[ -n "$upstream" ]] || return 0
+  git rev-parse --verify --quiet "$upstream" >/dev/null || return 0
+  read -r ahead behind <<< "$(git rev-list --left-right --count "HEAD...$upstream")"
+  (( behind > 0 )) || return 0
+  old="$(git rev-parse HEAD)"
+  if (( ahead == 0 )); then
+    _up_autostash "$branch" "$upstream" git merge --ff-only --autostash || { echo "$branch: could not fast-forward to $upstream." >&2; return 0; }
+  elif ! _up_autostash "$branch" "$upstream" git rebase --autostash --quiet; then
+    if [[ -d "$(git rev-parse --git-path rebase-merge)" || -d "$(git rev-parse --git-path rebase-apply)" ]]; then
+      git rebase --abort || return 1
+      echo "$branch: diverged from $upstream ($ahead ahead, $behind behind) and rebase conflicts; left as-is." >&2
+    fi
+    return 0
+  fi
+  new="$(git rev-parse HEAD)"
+  if (( ahead == 0 )); then _up_report "$branch" "$old" "$new"; else echo "$branch: rebased $ahead commits onto $upstream (+$behind)"; fi
+}
+
+# Fast-forward branches that are only behind. Branches checked out in other worktrees are
+# left alone (moving their ref would desync that worktree), except the default branch,
+# which is fast-forwarded inside its own worktree.
+_up_ff_others() {
+  local default_branch="$1" current="$2" checked_out="$3"
+  local wt_map="${4:-}" rows="${5:-}"
+  local branch head upstream track target wt_info wt_locked wt count=0
+  if [[ -z "$rows" ]]; then
+    rows="$(git for-each-ref --format='%(refname:short)|%(objectname)|%(upstream:short)|%(upstream:track)' refs/heads)" || return 1
+  fi
+  while IFS='|' read -r branch head upstream track; do
+    [[ "$branch" != "$current" && "$track" == "[behind "*"]" ]] || continue
+    target="$(git rev-parse --verify --quiet "$upstream")" || continue
+    if _up_has "$checked_out" "$branch"; then
+      [[ "$branch" == "$default_branch" ]] || continue
+      [[ -n "$wt_map" ]] || wt_map="$(_up_worktree_map)"
+      wt_info="$(_up_worktree_for "$wt_map" "$branch")" || continue
+      IFS=$'\t' read -r wt_locked wt <<< "$wt_info"
+      if [[ -z "$wt" ]] || ! ( _up_cd "$wt" && ! _up_busy && _up_autostash "$branch" "$upstream" git merge --ff-only --autostash ); then
+        continue
+      fi
+      _up_report "$branch (in $wt)" "$head" "$target"
+    elif git update-ref "refs/heads/$branch" "$target" "$head"; then
+      if [[ "$branch" == "$default_branch" ]]; then _up_report "$branch" "$head" "$target"; else count=$((count + 1)); fi
+    fi
+  done <<< "$rows"
+  (( count > 0 )) && echo "fast-forwarded $count other branches"
+  return 0
+}
+
+up() {
+  local branch default_branch wt_map checked_out rows online=1
+  git rev-parse --git-dir >/dev/null 2>&1 || { echo "up: not a git repository" >&2; return 1; }
+  if ! git fetch --prune --quiet origin; then
+    echo "fetch failed; continuing with last-fetched refs." >&2
+    online=0
+  fi
+  default_branch="$(_up_default_branch)"
+  branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+  wt_map="$(_up_worktree_map)"
+  checked_out="$(printf '%s\n' "$wt_map" | cut -f1)"
+  rows="$(git for-each-ref --format='%(refname:short)|%(objectname)|%(upstream:short)|%(upstream:track)' refs/heads)"
+
+  git rev-parse --verify --quiet "origin/$default_branch" >/dev/null && \
+    _up_cleanup_merged "$default_branch" "$branch" "$checked_out" "$online" "$wt_map" "$rows"
+  branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+  if [[ -z "$branch" ]]; then
+    echo "HEAD is detached; not syncing the current checkout."
+  elif _up_busy; then
+    echo "$branch: rebase/merge in progress; not syncing it."
+  else
+    _up_sync_current "$branch"
+  fi
+  _up_ff_others "$default_branch" "$branch" "$checked_out" "$wt_map" "$rows"
+  return 0
 }

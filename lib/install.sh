@@ -22,6 +22,64 @@ install_archive() (
   [[ ! -e $stage/$name ]] || { warn "Destination appeared during install: $dest"; return 1; }
 )
 
+verify_sha256() {
+  local expected=$1 file=$2 actual
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "$file" | awk '{print $1}')
+  else
+    actual=$(shasum -a 256 "$file" | awk '{print $1}')
+  fi
+  [[ $actual == "$expected" ]]
+}
+
+install_release_binary() (
+  local dest=$1 url=$2 sha256=$3 archive_entry=${4:-} stage source
+  if [[ -f $dest && -x $dest ]]; then
+    printf 'Keeping existing %s\n' "$dest"
+    return
+  fi
+  [[ ! -e $dest && ! -L $dest ]] || { warn "Refusing to overwrite $dest"; return 1; }
+  mkdir -p "${dest%/*}"
+  stage=$(mktemp -d "${dest%/*}/.ci-up.XXXXXXXX")
+  trap 'rm -rf -- "$stage"' EXIT
+  printf 'Installing %s...\n' "${dest##*/}"
+  source=$stage/download
+  download "$url" "$source"
+  if ! verify_sha256 "$sha256" "$source"; then
+    warn "Checksum verification failed for $url"
+    return 1
+  fi
+  if [[ -n $archive_entry ]]; then
+    tar -xzf "$source" -C "$stage" "$archive_entry"
+    source=$stage/$archive_entry
+  fi
+  install -m 755 "$source" "$stage/executable"
+  mv -n "$stage/executable" "$dest"
+  [[ ! -e $stage/executable ]] || { warn "Destination appeared during install: $dest"; return 1; }
+)
+
+install_k9s() {
+  local bin=$HOME/.local/bin version=0.51.0 target sha
+  case $(uname -m) in
+    x86_64|amd64)
+      target=amd64
+      sha=c3752ad51a5a4015a113819c4eeb6e55a4d0e4b8e652494797532f6fc8161dd7
+      ;;
+    aarch64|arm64)
+      target=arm64
+      sha=3ee05c82e5f9198928a4e86133608ba6a2c10a2244d6a7789e820f78319d640c
+      ;;
+    *)
+      warn 'No k9s binary configured for this architecture'
+      return 1
+      ;;
+  esac
+  install_release_binary "$bin/k9s" \
+    "https://github.com/derailed/k9s/releases/download/v$version/k9s_Linux_$target.tar.gz" \
+    "$sha" \
+    k9s
+}
+
 install_github_cli() {
   if command -v gh >/dev/null 2>&1; then
     printf 'Keeping existing gh (%s)\n' "$(gh --version | head -n 1)"
@@ -120,6 +178,8 @@ install_user_cli_tools() {
   else
     printf 'Keeping existing fx (%s)\n' "$("$bin/fx" --version)"
   fi
+
+  install_k9s
 }
 
 install_runtimes() {

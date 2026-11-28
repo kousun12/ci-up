@@ -115,11 +115,32 @@ if command -v zsh >/dev/null 2>&1; then
   PATH=/usr/bin:/bin:/usr/sbin:/sbin zsh -ic '
     set -e
     [[ $CI_UP_TEST == untouched && $path[1] == "$HOME/.local/bin" ]]
-    [[ $aliases[gst] == "git status" && $aliases[gd] == "git diff" && $aliases[gco] == "git checkout" ]]
-    (( $+functions[gcm] && $+functions[ggpush] ))
+    [[ $aliases[gst] == "git status" && $aliases[gd] == "git diff" && $aliases[gdc] == "git diff --cached" && $aliases[gco] == "git checkout" && $aliases[dk] == "docker compose" ]]
+    (( $+functions[gcm] && $+functions[ggpush] && $+functions[gcl] && $+functions[up] ))
     [[ $HISTFILE == "$HOME/.zsh_history" && $HISTSIZE == 300000 && $SAVEHIST == 250000 ]]
   '
 fi
+
+# Exercise checksum-verified binary installer offline.
+# shellcheck source=../lib/install.sh
+source "$ROOT/lib/install.sh"
+(
+  mkdir -p "$scratch/bin"
+  printf '#!/bin/sh\nprintf "k9s-fixture\\n"\n' > "$scratch/asset"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha=$(sha256sum "$scratch/asset" | awk '{print $1}')
+  else
+    sha=$(shasum -a 256 "$scratch/asset" | awk '{print $1}')
+  fi
+  download() { cp "$scratch/asset" "$2"; }
+  install_release_binary "$scratch/bin/k9s" fixture "$sha"
+  [[ $("$scratch/bin/k9s") == k9s-fixture ]]
+  download() { printf 'corrupted\n' > "$2"; }
+  rc=0
+  install_release_binary "$scratch/bin/k9s-bad" fixture "$sha" 2> "$scratch/checksum.log" || rc=$?
+  [[ $rc == 1 && ! -e $scratch/bin/k9s-bad ]]
+  grep -Fq 'Checksum verification failed' "$scratch/checksum.log"
+)
 
 # 8. Exercise runners/setup-arc.sh and runners/mount-nvme.sh in --dry-run mode.
 arc_out=$(/bin/bash "$ROOT/runners/setup-arc.sh" \

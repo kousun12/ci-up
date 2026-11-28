@@ -101,7 +101,7 @@ Delete or change `CI_RUNNER` in repository settings to fall back to GitHub-hoste
 | Containers & ARC | Official Docker Engine + Buildx + Compose plugin with tuned `/etc/docker/daemon.json` (`overlay2`, log rotation, BuildKit, high `nofile`). Optional `--with-k3s` installs single-node k3s (without Traefik) + Helm 3. |
 | Runtimes | `nvm` + Node (`22` and `26.13.1` by default, configurable via `CI_NODE_VERSIONS` / `CI_NODE_DEFAULT`), `pnpm` (`CI_PNPM_VERSION`), `Bun` (`CI_BUN_VERSION`), and `uv`/`uvx` + Python (`3.12` and `3.13`, configurable via `CI_PYTHON_VERSIONS`). |
 | Cache layout | Shared directories under `/srv/ci/cache/{pnpm,uv,pip,bun,npm,playwright,toolcache,actions,registry}` (configurable via `--data-dir`). |
-| Shell & CLI | `zsh` login shell with persistent history (250k saved / 300k in memory), `fzf` Ctrl-R search, syntax highlighting, compact `host:path (branch)` prompt, `~/.bash_aliases` (`gst`, `gd`, `gco`, `glog`, `gcm`, `ggpush`), plus `gh`, `rg`, `jq`, `fx`, `tmux`, `btop`. |
+| Shell & CLI | `zsh` login shell with persistent history (250k saved / 300k in memory), `fzf` Ctrl-R search, syntax highlighting, compact `host:path (branch)` prompt, `~/.bash_aliases` (`gst`, `gd`, `gdc`, `gco`, `gcl`, `gcm`, `ggpush`, `glog`, `up`, `grhh`, `gg`, `c`, `ca`, `dk`), plus `gh`, `k9s`, `rg`, `jq`, `fx`, `tmux`, `btop`. |
 | Networking & security | Official Tailscale APT repo, UFW firewall (`OpenSSH` + `tailscale0` allowed, unsolicited inbound denied), `fail2ban`, and optional key-verified `--harden-ssh`. |
 
 ## Check an existing host

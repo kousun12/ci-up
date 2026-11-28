@@ -71,6 +71,7 @@ doctor_tools_and_runtimes() {
   done
   doctor_file nvm "${NVM_DIR:-$HOME/.nvm}/nvm.sh" readable
   doctor_file fx "$bin/fx" executable
+  doctor_file k9s "$bin/k9s" executable
   doctor_file uv "$bin/uv" executable
   doctor_file uvx "$bin/uvx" executable
   doctor_cmd node node

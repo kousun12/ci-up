@@ -31,7 +31,7 @@ install_zsh_config() {
   managed=$HOME/.config/ci-up/zshrc.zsh
   mkdir -p "$zdotdir" "${managed%/*}"
   if [[ ! -e $aliases && ! -L $aliases ]]; then
-    cp -n "$ROOT/config/bash_aliases" "$aliases"
+    cp "$ROOT/config/bash_aliases" "$aliases"
   fi
   if [[ ! -e $managed ]] || ! cmp -s "$ROOT/config/zshrc.zsh" "$managed"; then
     install -m 644 "$ROOT/config/zshrc.zsh" "$managed"
