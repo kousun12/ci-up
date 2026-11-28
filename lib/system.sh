@@ -89,6 +89,7 @@ install_base_packages() {
     libssl-dev \
     libxml2-dev \
     libxslt1-dev \
+    locales \
     lsb-release \
     lsof \
     make \
@@ -116,6 +117,10 @@ install_base_packages() {
     zsh-syntax-highlighting \
     zstd
   git lfs install --skip-repo >/dev/null 2>&1 || true
+  if ! locale -a 2>/dev/null | grep -Eiq '^en_US\.utf-?8$'; then
+    run_root locale-gen en_US.UTF-8 >/dev/null 2>&1 || true
+    run_root update-locale LANG=en_US.UTF-8 >/dev/null 2>&1 || true
+  fi
 }
 
 install_playwright_deps() {
@@ -229,6 +234,8 @@ ChallengeResponseAuthentication no
 PermitRootLogin prohibit-password
 PubkeyAuthentication yes
 EOF
+  # Ubuntu 24.04 uses ssh.socket activation, so /run/sshd may not exist yet for sshd -t.
+  run_root install -d -m 755 /run/sshd
   if ! run_root sshd -t; then
     run_root rm -f "$dropin"
     warn 'sshd config validation failed; reverted SSH hardening drop-in.'

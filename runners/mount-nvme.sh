@@ -66,6 +66,10 @@ run_root() {
 }
 
 [[ -b $DEVICE ]] || { printf 'Error: %s is not a block device.\n' "$DEVICE" >&2; exit 1; }
+command -v mkfs.xfs >/dev/null 2>&1 || {
+  printf 'Error: mkfs.xfs not found. Install it first: sudo apt-get update && sudo apt-get install -y xfsprogs\n' >&2
+  exit 1
+}
 
 if lsblk -nr -o MOUNTPOINT "$DEVICE" | grep -q '[^[:space:]]'; then
   printf 'Refusing to format %s: device or one of its partitions is currently mounted.\n' "$DEVICE" >&2
