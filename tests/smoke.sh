@@ -155,6 +155,7 @@ arc_out=$(/bin/bash "$ROOT/runners/setup-arc.sh" \
    $arc_out == *'image: docker:dind'* &&
    $arc_out == *'--registry-mirror=http://10.43.0.1:5000'* &&
    $arc_out == *'name: npm_config_store_dir'* &&
+   $arc_out == *'name: pnpm_config_store_dir'* &&
    $arc_out == *'path: "/srv/ci/cache/pnpm"'* &&
    $arc_out == *'path: "/srv/ci/cache/next"'* ]]
 

@@ -158,6 +158,8 @@ EOF
             value: /cache/pnpm
           - name: npm_config_store_dir
             value: /cache/pnpm
+          - name: pnpm_config_store_dir
+            value: /cache/pnpm
           - name: UV_CACHE_DIR
             value: /cache/uv
           - name: PLAYWRIGHT_BROWSERS_PATH
