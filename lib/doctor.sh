@@ -131,7 +131,7 @@ doctor_services() {
 doctor_storage() {
   local sub avail
   doctor_file "CI data dir ($DATA_DIR)" "$DATA_DIR" directory
-  for sub in pnpm uv playwright toolcache; do
+  for sub in pnpm uv next playwright toolcache; do
     doctor_file "CI cache ($sub)" "$DATA_DIR/cache/$sub" directory
   done
   if [[ -d $DATA_DIR ]]; then

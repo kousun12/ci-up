@@ -189,7 +189,7 @@ configure_data_dirs() {
   local base=$1 sub
   printf 'Ensuring CI cache and workspace directories under %s...\n' "$base"
   run_root mkdir -p "$base/work" "$base/cache"
-  for sub in pnpm uv pip bun npm playwright toolcache actions registry; do
+  for sub in pnpm uv pip bun npm next playwright toolcache actions registry; do
     run_root mkdir -p "$base/cache/$sub"
     # World-writable with sticky bit so host users and container runner UIDs can share caches.
     run_root chmod 1777 "$base/cache/$sub"

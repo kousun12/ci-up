@@ -156,6 +156,8 @@ EOF
             value: "120"
           - name: PNPM_STORE_DIR
             value: /cache/pnpm
+          - name: npm_config_store_dir
+            value: /cache/pnpm
           - name: UV_CACHE_DIR
             value: /cache/uv
           - name: PLAYWRIGHT_BROWSERS_PATH
@@ -175,6 +177,8 @@ EOF
             mountPath: /cache/playwright
           - name: cache-toolcache
             mountPath: /cache/toolcache
+          - name: cache-next
+            mountPath: /cache/next
     volumes:
       - name: work
         emptyDir: {}
@@ -197,6 +201,10 @@ EOF
       - name: cache-toolcache
         hostPath:
           path: "${DATA_DIR}/cache/toolcache"
+          type: DirectoryOrCreate
+      - name: cache-next
+        hostPath:
+          path: "${DATA_DIR}/cache/next"
           type: DirectoryOrCreate
 EOF
 }
