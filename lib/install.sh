@@ -250,11 +250,31 @@ install_runtimes() {
 }
 
 install_k3s_and_helm() {
+  local ts_ip=
+  if command -v tailscale >/dev/null 2>&1; then
+    ts_ip=$(tailscale ip -4 2>/dev/null | head -n 1 || true)
+  fi
+
   if ! command -v k3s >/dev/null 2>&1; then
-    printf 'Installing single-node k3s (without Traefik)...\n'
+    printf 'Installing k3s server (without Traefik)...\n'
+    run_root mkdir -p /etc/rancher/k3s
+    {
+      printf 'disable:\n  - traefik\n'
+      printf 'write-kubeconfig-mode: "0644"\n'
+      if [[ -n $ts_ip ]]; then
+        # Bind k3s and Flannel to tailscale0 so worker nodes can join over Tailscale
+        # without opening public firewall ports.
+        printf 'node-ip: %s\n' "$ts_ip"
+        printf 'flannel-iface: tailscale0\n'
+        printf 'tls-san:\n  - %s\n' "$ts_ip"
+      fi
+    } | run_root tee /etc/rancher/k3s/config.yaml >/dev/null
     download https://get.k3s.io "$WORK/k3s-install.sh"
-    run_root env INSTALL_K3S_EXEC='server --disable=traefik --write-kubeconfig-mode=644' \
-      /bin/sh "$WORK/k3s-install.sh"
+    run_root env INSTALL_K3S_EXEC='server' /bin/sh "$WORK/k3s-install.sh"
+    if [[ -z $ts_ip ]]; then
+      printf 'Tip: Tailscale was not signed in yet; before joining worker nodes over Tailscale,\n'
+      printf '     add node-ip / flannel-iface: tailscale0 / tls-san to /etc/rancher/k3s/config.yaml and restart k3s.\n'
+    fi
   else
     printf 'Keeping existing k3s (%s)\n' "$(k3s --version | head -n 1)"
   fi

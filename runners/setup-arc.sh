@@ -103,6 +103,14 @@ maxRunners: ${MAX_RUNNERS}
 template:
   spec:
     restartPolicy: Never
+    # Balance concurrent runner pods across nodes automatically in multi-node k3s clusters.
+    topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            actions.github.com/scale-set-name: "${SCALE_SET_NAME}"
     initContainers:
       - name: init-dind-externals
         image: "${RUNNER_IMAGE}"

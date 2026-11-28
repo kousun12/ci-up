@@ -122,9 +122,33 @@ doctor_services() {
 
   if command -v k3s >/dev/null 2>&1; then
     doctor_ok "k3s: $(command -v k3s)"
-    doctor_cmd helm helm
+    if command -v systemctl >/dev/null 2>&1; then
+      if systemctl is-active --quiet k3s 2>/dev/null; then
+        doctor_ok 'k3s server service: active'
+        doctor_cmd helm helm
+      elif systemctl is-active --quiet k3s-agent 2>/dev/null; then
+        doctor_ok 'k3s-agent worker service: active'
+      else
+        doctor_issue 'k3s service: neither k3s nor k3s-agent is active'
+      fi
+    else
+      doctor_cmd helm helm
+    fi
   else
     doctor_info 'k3s: not installed (optional; rerun bootstrap.sh with --with-k3s for ARC)'
+  fi
+
+  if [[ -x /usr/local/sbin/ci-up-prune ]]; then
+    doctor_ok 'Cache prune script: /usr/local/sbin/ci-up-prune'
+    if command -v systemctl >/dev/null 2>&1; then
+      if systemctl is-enabled --quiet ci-up-prune.timer 2>/dev/null; then
+        doctor_ok 'Weekly prune timer: ci-up-prune.timer enabled'
+      else
+        doctor_issue 'Weekly prune timer: ci-up-prune.timer not enabled'
+      fi
+    fi
+  else
+    doctor_info 'Cache prune script: /usr/local/sbin/ci-up-prune not installed'
   fi
 }
 

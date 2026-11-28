@@ -53,11 +53,10 @@ CI_DATA_DIR=/srv/ci docker compose -f runners/cache-services.compose.yml up -d r
 
 ### 2. Optional: build the pre-baked runner image
 
-Pre-installs Node, pnpm, Bun, Python, `uv`, `libmagic1`, `postgresql-client`, and Playwright Chromium system libraries so jobs skip OS dependency installs:
+Pre-installs Node, pnpm, Bun, Python, `uv`, `libmagic1`, `postgresql-client`, and Playwright Chromium system libraries so jobs skip OS dependency installs, and imports the image into k3s containerd:
 
 ```sh
-docker build -f runners/Dockerfile.runner -t ci-runner:local runners/
-docker save ci-runner:local | sudo k3s ctr images import -
+./runners/build-runner-image.sh
 ```
 
 ### 3. Deploy ARC and a runner scale set
@@ -92,15 +91,90 @@ runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
 
 Delete or change `CI_RUNNER` in repository settings to fall back to GitHub-hosted runners immediately without editing workflow files.
 
+## Adding a second machine (multi-node k3s cluster)
+
+You can scale capacity behind the same `runs-on:` label by joining additional bare-metal machines as k3s worker nodes over Tailscale—no workflow changes or separate ARC scale sets needed. `runners/setup-arc.sh` attaches `topologySpreadConstraints` across `kubernetes.io/hostname`, so ARC balances pods automatically once a new node joins.
+
+### On the primary server node (`ci-1`)
+
+1. Ensure k3s advertises its Tailscale IP (`/etc/rancher/k3s/config.yaml` — `bootstrap.sh --with-k3s` writes this automatically if Tailscale is already up before k3s installs; otherwise add it and restart `k3s`):
+   ```yaml
+   disable:
+     - traefik
+   write-kubeconfig-mode: "0644"
+   node-ip: <node1-tailscale-ip>
+   flannel-iface: tailscale0
+   tls-san:
+     - <node1-tailscale-ip>
+   ```
+2. If you run the local Docker pull-through mirror, bind it on Node 1's Tailscale IP so worker nodes can reach it too (`REGISTRY_BIND_ADDR=<node1-tailscale-ip>`), and pass `--registry-mirror http://<node1-tailscale-ip>:5000` to `setup-arc.sh`.
+3. Print the server IP and join token:
+   ```sh
+   tailscale ip -4
+   sudo cat /var/lib/rancher/k3s/server/node-token
+   ```
+
+### On the new worker node (`ci-2`)
+
+1. Mount the dedicated NVMe drive (if present):
+   ```sh
+   git clone https://github.com/kousun12/ci-up.git && cd ci-up
+   ./runners/mount-nvme.sh --device /dev/nvme1n1 --mount /srv/ci --apply
+   ```
+2. Bootstrap the OS, caches, Docker, runtimes, and weekly prune timer (omit `--with-k3s`), then join Tailscale:
+   ```sh
+   ./bootstrap.sh --hostname ci-2
+   sudo tailscale up --ssh --hostname ci-2
+   ./bootstrap.sh --harden-ssh
+   ```
+3. Join the k3s cluster over Tailscale as a worker node:
+   ```sh
+   K3S_TOKEN=<node-token> ./runners/join-k3s-agent.sh --server https://<node1-tailscale-ip>:6443
+   ```
+4. Build and import `ci-runner:local` into this node's k3s containerd so pods scheduled here find the local image immediately:
+   ```sh
+   ./runners/build-runner-image.sh
+   ./bootstrap.sh --doctor
+   ```
+
+### Back on the primary server node (`ci-1`)
+
+Verify the new worker is `Ready` and raise `--max-runners` (e.g. `12` → `24`):
+
+```sh
+kubectl get nodes -o wide
+export GITHUB_PAT=ghp_...
+./runners/setup-arc.sh \
+  --url https://github.com/OWNER/REPO \
+  --name ci-runners \
+  --max-runners 24 \
+  --image ci-runner:local
+```
+
+## Weekly cache pruning and health checks
+
+`bootstrap.sh` installs `/usr/local/sbin/ci-up-prune` and enables `ci-up-prune.timer` (weekly Sunday 04:00 UTC with 15m jitter) to keep `/srv/ci` clean without deleting pre-baked `ci-runner:local` images:
+
+- Prunes `pnpm` store, `uv` cache, stale `.next/cache` tarballs (>14 days) and `.partial.*` files (>1 day), stale `/srv/ci/work` entries (>7 days), unused Docker images/build cache (>7 days), and untagged `<none>` k3s containerd layers.
+- Preview or run manually anytime:
+  ```sh
+  ./runners/prune-caches.sh --dry-run
+  sudo systemctl start ci-up-prune.service
+  ```
+- Run a disk/service health check (exits `1` if `/srv/ci` >= 75% or Docker/Tailscale/k3s is inactive; optionally POSTs `{"text": "..."}` to `CI_ALERT_WEBHOOK_URL` from `/etc/ci-up/alerts.env`):
+  ```sh
+  ./runners/check-health.sh --dry-run
+  ```
+
 ## What it sets up
 
 | Area | Configuration |
 | --- | --- |
 | System & kernel | Ubuntu 24.04+ base build tools (`build-essential`, `cmake`, `git-lfs`, `zstd`, `xfsprogs`, `nvme-cli`), unattended security upgrades, `sysctl` tuning (`fs.inotify.max_user_watches=1048576`, `vm.max_map_count=1048576`, `vm.swappiness=1`), and high `nofile`/`nproc` limits. |
 | Native CI libs | `libmagic1`, `libpq-dev`, `postgresql-client`, `ffmpeg`, Cairo/Pango/image libs, fonts, and headless Chromium / Playwright shared libraries. |
-| Containers & ARC | Official Docker Engine + Buildx + Compose plugin with tuned `/etc/docker/daemon.json` (`overlay2`, log rotation, BuildKit, high `nofile`). Optional `--with-k3s` installs single-node k3s (without Traefik) + Helm 3. |
+| Containers & ARC | Official Docker Engine + Buildx + Compose plugin with tuned `/etc/docker/daemon.json` (`overlay2`, log rotation, BuildKit, high `nofile`). Optional `--with-k3s` installs k3s server (without Traefik, Tailscale-aware) + Helm 3; `runners/join-k3s-agent.sh` joins worker nodes over Tailscale. |
 | Runtimes | `nvm` + Node (`22` and `26.13.1` by default, configurable via `CI_NODE_VERSIONS` / `CI_NODE_DEFAULT`), `pnpm` (`CI_PNPM_VERSION`), `Bun` (`CI_BUN_VERSION`), and `uv`/`uvx` + Python (`3.12` and `3.13`, configurable via `CI_PYTHON_VERSIONS`). |
-| Cache layout | Shared directories under `/srv/ci/cache/{pnpm,uv,pip,bun,npm,playwright,toolcache,actions,registry}` (configurable via `--data-dir`). |
+| Cache & hygiene | Shared directories under `/srv/ci/cache/{pnpm,uv,pip,bun,npm,next,playwright,toolcache,actions,registry}` (configurable via `--data-dir`), weekly `ci-up-prune.timer` systemd cleanup, and `ci-up-health` disk/service check. |
 | Shell & CLI | `zsh` login shell with persistent history (250k saved / 300k in memory), `fzf` Ctrl-R search, syntax highlighting, compact `host:path (branch)` prompt, `~/.bash_aliases` (`gst`, `gd`, `gdc`, `gco`, `gcl`, `gcm`, `ggpush`, `glog`, `up`, `grhh`, `gg`, `c`, `ca`, `dk`), plus `gh`, `k9s`, `rg`, `jq`, `fx`, `tmux`, `btop`. |
 | Networking & security | Official Tailscale APT repo, UFW firewall (`OpenSSH` + `tailscale0` allowed, unsolicited inbound denied), `fail2ban`, and optional key-verified `--harden-ssh`. |
 

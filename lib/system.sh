@@ -260,3 +260,43 @@ configure_hostname() {
     fi
   fi
 }
+
+install_prune_timer() {
+  local data_dir=$1
+  local prune_bin=/usr/local/sbin/ci-up-prune
+  local health_bin=/usr/local/sbin/ci-up-health
+  local svc=/etc/systemd/system/ci-up-prune.service
+  local timer=/etc/systemd/system/ci-up-prune.timer
+
+  printf 'Installing weekly cache-pruning timer and health check (%s)...\n' "$data_dir"
+  run_root install -m 755 "$ROOT/runners/prune-caches.sh" "$prune_bin"
+  run_root install -m 755 "$ROOT/runners/check-health.sh" "$health_bin"
+
+  run_root tee "$svc" >/dev/null <<EOF
+[Unit]
+Description=Prune ci-up NVMe caches and stale container layers
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=${prune_bin} --data-dir ${data_dir}
+EOF
+
+  run_root tee "$timer" >/dev/null <<'EOF'
+[Unit]
+Description=Run ci-up weekly cache pruning
+
+[Timer]
+OnCalendar=Sun *-*-* 04:00:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    run_root systemctl daemon-reload
+    run_root systemctl enable --now ci-up-prune.timer >/dev/null
+  fi
+}

@@ -37,13 +37,14 @@ mkdir -p "$HOME"
 plan=$(/bin/bash "$ROOT/bootstrap.sh" --dry-run)
 [[ $plan == *'Ubuntu 24.04+'* && $plan == *'Playwright'* && $plan == *'Docker Engine'* &&
    $plan == *'Tailscale'* && $plan == *'UFW firewall'* && $plan == *'/srv/ci/cache/'* &&
+   $plan == *'ci-up-prune.timer'* &&
    $plan != *'k3s'* && $plan != *'Disable SSH password'* && $plan != *'Set system hostname'* ]]
 
 plan=$(/bin/bash "$ROOT/bootstrap.sh" --dry-run --with-k3s --harden-ssh --hostname ci-lax-1 --data-dir /mnt/nvme)
 [[ $plan == *'k3s'* && $plan == *'Disable SSH password'* && $plan == *'ci-lax-1'* && $plan == *'/mnt/nvme/cache/'* ]]
 
-plan=$(/bin/bash "$ROOT/bootstrap.sh" --dry-run --skip-docker --skip-runtimes --skip-firewall)
-[[ $plan != *'Docker Engine'* && $plan != *'Install nvm'* && $plan != *'UFW firewall'* ]]
+plan=$(/bin/bash "$ROOT/bootstrap.sh" --dry-run --skip-docker --skip-runtimes --skip-firewall --skip-prune-timer)
+[[ $plan != *'Docker Engine'* && $plan != *'Install nvm'* && $plan != *'UFW firewall'* && $plan != *'ci-up-prune.timer'* ]]
 
 [[ -z $(ls -A "$HOME") ]]
 
@@ -142,7 +143,7 @@ source "$ROOT/lib/install.sh"
   grep -Fq 'Checksum verification failed' "$scratch/checksum.log"
 )
 
-# 8. Exercise runners/setup-arc.sh and runners/mount-nvme.sh in --dry-run mode.
+# 8. Exercise runners/*.sh in --dry-run mode.
 arc_out=$(/bin/bash "$ROOT/runners/setup-arc.sh" \
   --url https://github.com/example-org/example-repo \
   --name fast-ci \
@@ -152,6 +153,8 @@ arc_out=$(/bin/bash "$ROOT/runners/setup-arc.sh" \
   --dry-run)
 [[ $arc_out == *'githubConfigUrl: "https://github.com/example-org/example-repo"'* &&
    $arc_out == *'maxRunners: 16'* &&
+   $arc_out == *'topologySpreadConstraints:'* &&
+   $arc_out == *'actions.github.com/scale-set-name: "fast-ci"'* &&
    $arc_out == *'image: docker:dind'* &&
    $arc_out == *'--registry-mirror=http://10.43.0.1:5000'* &&
    $arc_out == *'name: npm_config_store_dir'* &&
@@ -168,6 +171,25 @@ nvme_out=$(/bin/bash "$ROOT/runners/mount-nvme.sh" --device /dev/nvme1n1 --mount
 
 rc=0
 /bin/bash "$ROOT/runners/mount-nvme.sh" --device not-a-dev >/dev/null 2>&1 || rc=$?
+[[ $rc == 64 ]]
+
+mkdir -p "$scratch/ci/cache/next" "$scratch/ci/work"
+prune_out=$(/bin/bash "$ROOT/runners/prune-caches.sh" --data-dir "$scratch/ci" --dry-run)
+[[ $prune_out == *'Disk before prune'* && $prune_out == *'Disk after prune'* ]]
+
+health_out=$(/bin/bash "$ROOT/runners/check-health.sh" --data-dir "$scratch/ci" --disk-threshold 99 --dry-run)
+[[ $health_out == *'healthy'* ]]
+rc=0
+health_fail=$(CI_ALERT_WEBHOOK_URL=https://example.invalid/hook /bin/bash "$ROOT/runners/check-health.sh" --data-dir "$scratch/missing" --dry-run 2>&1) || rc=$?
+[[ $rc == 1 && $health_fail == *'does not exist'* && $health_fail == *'Would POST to webhook'* ]]
+
+img_out=$(/bin/bash "$ROOT/runners/build-runner-image.sh" --tag ci-runner:test --dry-run)
+[[ $img_out == *'docker build'* && $img_out == *'ci-runner:test'* && $img_out == *'k3s ctr images import -'* ]]
+
+join_out=$(/bin/bash "$ROOT/runners/join-k3s-agent.sh" --server https://100.64.0.1:6443 --node-ip 100.64.0.2 --dry-run)
+[[ $join_out == *'server: https://100.64.0.1:6443'* && $join_out == *'node-ip: 100.64.0.2'* && $join_out == *'flannel-iface: tailscale0'* ]]
+rc=0
+/bin/bash "$ROOT/runners/join-k3s-agent.sh" --server http://insecure --dry-run >/dev/null 2>&1 || rc=$?
 [[ $rc == 64 ]]
 
 # 9. Verify GitHub credential helper logic offline.

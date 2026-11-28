@@ -16,6 +16,7 @@ Options:
   --skip-firewall      Do not configure UFW firewall rules.
   --skip-docker        Skip Docker Engine installation and daemon tuning.
   --skip-runtimes      Skip installing Node (nvm), pnpm, Bun, Python, and uv.
+  --skip-prune-timer   Skip installing the weekly systemd cache-pruning timer.
   --doctor             Check installed tools, runtimes, Docker, Tailscale, and kernel tuning without changes.
   -h, --help           Show this help message.
 
@@ -35,6 +36,7 @@ HARDEN_SSH=0
 SKIP_FIREWALL=0
 SKIP_DOCKER=0
 SKIP_RUNTIMES=0
+SKIP_PRUNE_TIMER=0
 HOSTNAME_TARGET=
 DATA_DIR=/srv/ci
 
@@ -47,6 +49,7 @@ while (( $# )); do
     --skip-firewall) SKIP_FIREWALL=1 ;;
     --skip-docker) SKIP_DOCKER=1 ;;
     --skip-runtimes) SKIP_RUNTIMES=1 ;;
+    --skip-prune-timer) SKIP_PRUNE_TIMER=1 ;;
     --hostname)
       shift
       if (( ! $# )) || [[ -z $1 ]]; then usage >&2; exit 64; fi
@@ -71,7 +74,7 @@ while (( $# )); do
   shift
 done
 
-if (( DOCTOR && (DRY_RUN || WITH_K3S || HARDEN_SSH || SKIP_FIREWALL || SKIP_DOCKER || SKIP_RUNTIMES) )) ||
+if (( DOCTOR && (DRY_RUN || WITH_K3S || HARDEN_SSH || SKIP_FIREWALL || SKIP_DOCKER || SKIP_RUNTIMES || SKIP_PRUNE_TIMER) )) ||
    { (( DOCTOR )) && [[ -n $HOSTNAME_TARGET ]]; }; then
   usage >&2
   exit 64
@@ -102,7 +105,7 @@ if (( DRY_RUN )); then
     '• Install base packages, build toolchains, native CI libraries (libmagic, libpq, ffmpeg, Cairo/Pango), and headless Chromium/Playwright system libraries.' \
     '• Apply CI kernel sysctls (/etc/sysctl.d/99-ci-up.conf) and open-file/process limits (/etc/security/limits.d/99-ci-up-limits.conf).' \
     '• Enable unattended security upgrades.' \
-    "• Create shared CI cache directories under $DATA_DIR/cache/{pnpm,uv,pip,bun,npm,playwright,toolcache,actions}." \
+    "• Create shared CI cache directories under $DATA_DIR/cache/{pnpm,uv,pip,bun,npm,next,playwright,toolcache,actions,registry}." \
     '• Set zsh as the login shell and install managed zsh config + ~/.bash_aliases without overwriting existing configs.' \
     '• Install GitHub CLI (gh), fx, k9s, ripgrep, jq, fzf, tmux, and btop; configure gh HTTPS git helper if signed in.' \
     '• Install Tailscale from its official APT repository.'
@@ -121,6 +124,9 @@ if (( DRY_RUN )); then
   fi
   if (( WITH_K3S )); then
     printf '%s\n' '• Install single-node k3s (without Traefik) and Helm for GitHub Actions Runner Controller (ARC).'
+  fi
+  if (( ! SKIP_PRUNE_TIMER )); then
+    printf '• Install weekly systemd cache-pruning timer (ci-up-prune.timer) and health check script for %s.\n' "$DATA_DIR"
   fi
   if [[ -n $HOSTNAME_TARGET ]]; then
     printf '• Set system hostname and Tailscale hostname (if signed in) to %s.\n' "$HOSTNAME_TARGET"
@@ -179,6 +185,9 @@ install_zsh_config
 install_user_cli_tools
 if (( ! SKIP_RUNTIMES )); then
   install_runtimes
+fi
+if (( ! SKIP_PRUNE_TIMER )); then
+  install_prune_timer "$DATA_DIR"
 fi
 configure_github_credentials
 
