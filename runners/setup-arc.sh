@@ -98,11 +98,52 @@ githubConfigSecret: "${SECRET_NAME}"
 minRunners: ${MIN_RUNNERS}
 maxRunners: ${MAX_RUNNERS}
 
-containerMode:
-  type: "dind"
-
+# Define the full dind pod spec directly (matching ARC 0.15+ native sidecar layout)
+# so custom cache mounts and optional --registry-mirror never duplicate chart volumes.
 template:
   spec:
+    restartPolicy: Never
+    initContainers:
+      - name: init-dind-externals
+        image: "${RUNNER_IMAGE}"
+        imagePullPolicy: IfNotPresent
+        command: ["cp"]
+        args: ["-r", "/home/runner/externals/.", "/home/runner/tmpDir/"]
+        volumeMounts:
+          - name: dind-externals
+            mountPath: /home/runner/tmpDir
+      - name: dind
+        image: docker:dind
+        args:
+          - dockerd
+          - --host=unix:///var/run/docker.sock
+          - --group=\$(DOCKER_GROUP_GID)
+EOF
+  if [[ -n $REGISTRY_MIRROR ]]; then
+    cat <<EOF
+          - --registry-mirror=${REGISTRY_MIRROR}
+EOF
+  fi
+  cat <<EOF
+        env:
+          - name: DOCKER_GROUP_GID
+            value: "123"
+        securityContext:
+          privileged: true
+        restartPolicy: Always
+        startupProbe:
+          exec:
+            command: ["docker", "info"]
+          initialDelaySeconds: 0
+          failureThreshold: 24
+          periodSeconds: 5
+        volumeMounts:
+          - name: work
+            mountPath: /home/runner/_work
+          - name: dind-sock
+            mountPath: /var/run
+          - name: dind-externals
+            mountPath: /home/runner/externals
     containers:
       - name: runner
         image: "${RUNNER_IMAGE}"
@@ -111,6 +152,8 @@ template:
         env:
           - name: DOCKER_HOST
             value: unix:///var/run/docker.sock
+          - name: RUNNER_WAIT_FOR_DOCKER_IN_SECONDS
+            value: "120"
           - name: PNPM_STORE_DIR
             value: /cache/pnpm
           - name: UV_CACHE_DIR
@@ -132,31 +175,6 @@ template:
             mountPath: /cache/playwright
           - name: cache-toolcache
             mountPath: /cache/toolcache
-EOF
-  if [[ -n $REGISTRY_MIRROR ]]; then
-    cat <<EOF
-      - name: dind
-        image: docker:dind
-        args:
-          - dockerd
-          - --host=unix:///var/run/docker.sock
-          - --group=\$(DOCKER_GROUP_GID)
-          - --registry-mirror=${REGISTRY_MIRROR}
-        env:
-          - name: DOCKER_GROUP_GID
-            value: "123"
-        securityContext:
-          privileged: true
-        volumeMounts:
-          - name: work
-            mountPath: /home/runner/_work
-          - name: dind-sock
-            mountPath: /var/run
-          - name: dind-externals
-            mountPath: /home/runner/externals
-EOF
-  fi
-  cat <<EOF
     volumes:
       - name: work
         emptyDir: {}

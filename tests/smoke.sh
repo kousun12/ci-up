@@ -131,7 +131,7 @@ arc_out=$(/bin/bash "$ROOT/runners/setup-arc.sh" \
   --dry-run)
 [[ $arc_out == *'githubConfigUrl: "https://github.com/example-org/example-repo"'* &&
    $arc_out == *'maxRunners: 16'* &&
-   $arc_out == *'type: "dind"'* &&
+   $arc_out == *'image: docker:dind'* &&
    $arc_out == *'--registry-mirror=http://10.43.0.1:5000'* &&
    $arc_out == *'path: "/srv/ci/cache/pnpm"'* ]]
 
