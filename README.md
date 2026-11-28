@@ -72,11 +72,12 @@ No repository URLs or tokens live in this repo—pass them at deploy time (suppo
   --image ci-runner:local \
   --dry-run
 
-# Deploy:
+# Deploy (pass --min-runners 1 if you use GitHub API health/spillover probes so /actions/runners sees a warm online runner):
 export GITHUB_PAT=ghp_...
 ./runners/setup-arc.sh \
   --url https://github.com/OWNER/REPO \
   --name ci-runners \
+  --min-runners 1 \
   --max-runners 12 \
   --image ci-runner:local
 ```

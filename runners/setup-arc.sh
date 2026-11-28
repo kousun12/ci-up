@@ -24,7 +24,7 @@ Options:
   --name NAME                  Runner scale set name / `runs-on:` label (default: ci-runners).
   --namespace NS               Kubernetes namespace for runner pods (default: arc-runners).
   --controller-namespace NS    Kubernetes namespace for ARC controller (default: arc-systems).
-  --min-runners N              Warm idle runners to keep ready (default: 0).
+  --min-runners N              Warm idle runners to keep ready (default: 0; set 1 for instant pickup & GitHub API HA probes).
   --max-runners N              Max concurrent runner pods on this host (default: 12).
   --image IMAGE                Runner container image (default: ghcr.io/actions/actions-runner:latest).
   --data-dir DIR               Host NVMe cache base directory (default: /srv/ci).
