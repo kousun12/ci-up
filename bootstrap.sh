@@ -158,6 +158,9 @@ configure_data_dirs "$DATA_DIR"
 install_github_cli
 install_tailscale
 
+if [[ -n $HOSTNAME_TARGET ]]; then
+  configure_hostname "$HOSTNAME_TARGET"
+fi
 if (( ! SKIP_FIREWALL )); then
   configure_firewall
 fi
@@ -178,10 +181,6 @@ if (( ! SKIP_RUNTIMES )); then
   install_runtimes
 fi
 configure_github_credentials
-
-if [[ -n $HOSTNAME_TARGET ]]; then
-  configure_hostname "$HOSTNAME_TARGET"
-fi
 
 printf '\nci-up bootstrap complete.\n'
 printf 'Next steps:\n'

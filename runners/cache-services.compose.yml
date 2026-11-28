@@ -4,11 +4,12 @@
 #   2. actions-cache:   Optional local GitHub Actions cache server on :3000 (for use with
 #      custom/forked runners that honor CUSTOM_ACTIONS_RESULTS_URL).
 #
-# Start both services on your CI host:
+# Start both services on your CI host (bound to localhost by default so Docker does not
+# expose ports past UFW; pass REGISTRY_BIND_ADDR=10.42.0.1 to reach from k3s pods):
 #   CI_DATA_DIR=/srv/ci docker compose -f runners/cache-services.compose.yml up -d
 #
-# Or start only the Docker Hub mirror:
-#   CI_DATA_DIR=/srv/ci docker compose -f runners/cache-services.compose.yml up -d registry-mirror
+# Or start only the Docker Hub mirror for k3s pods:
+#   REGISTRY_BIND_ADDR=10.42.0.1 CI_DATA_DIR=/srv/ci docker compose -f runners/cache-services.compose.yml up -d registry-mirror
 
 services:
   registry-mirror:
@@ -16,7 +17,7 @@ services:
     container_name: ci-registry-mirror
     restart: unless-stopped
     ports:
-      - "${REGISTRY_BIND_ADDR:-0.0.0.0}:5000:5000"
+      - "${REGISTRY_BIND_ADDR:-127.0.0.1}:5000:5000"
     environment:
       REGISTRY_PROXY_REMOTEURL: https://registry-1.docker.io
       REGISTRY_STORAGE_DELETE_ENABLED: "true"
