@@ -66,7 +66,7 @@ doctor_shell() {
 doctor_tools_and_runtimes() {
   local bin=$HOME/.local/bin tool
   export PATH="$bin:$HOME/.bun/bin:$PATH"
-  for tool in git gh rg jq fzf tmux btop psql; do
+  for tool in git gh rg jq fzf tmux btop neofetch psql; do
     doctor_cmd "$tool" "$tool"
   done
   doctor_file nvm "${NVM_DIR:-$HOME/.nvm}/nvm.sh" readable

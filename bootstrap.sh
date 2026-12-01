@@ -107,7 +107,7 @@ if (( DRY_RUN )); then
     '• Enable unattended security upgrades.' \
     "• Create shared CI cache directories under $DATA_DIR/cache/{pnpm,uv,pip,bun,npm,next,playwright,toolcache,actions,registry}." \
     '• Set zsh as the login shell and install managed zsh config + ~/.bash_aliases without overwriting existing configs.' \
-    '• Install GitHub CLI (gh), fx, k9s, ripgrep, jq, fzf, tmux, and btop; configure gh HTTPS git helper if signed in.' \
+    '• Install GitHub CLI (gh), fx, k9s, ripgrep, jq, fzf, tmux, btop, and neofetch; configure gh HTTPS git helper if signed in.' \
     '• Install Tailscale from its official APT repository.'
   if (( ! SKIP_FIREWALL )); then
     printf '%s\n' '• Configure UFW firewall (deny inbound by default; allow OpenSSH and tailscale0).'

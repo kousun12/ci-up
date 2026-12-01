@@ -94,6 +94,7 @@ install_base_packages() {
     lsof \
     make \
     ncdu \
+    neofetch \
     nvme-cli \
     openssh-server \
     pkg-config \
