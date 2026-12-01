@@ -13,7 +13,7 @@ cd ci-up
 ./bootstrap.sh --hostname ci-1 --with-k3s
 ```
 
-Run as a normal `sudo` user or as `root`.
+Run as `root` or as a `sudo` user. System packages, kernel tuning, Docker, and services are installed as root, while user-space tools (`zsh` config, `nvm`/Node, `pnpm`, Bun, `uv`/Python, `fx`, `k9s`, `~/.kube/config`) are installed under a non-root user—**`zo` by default** (override with `--user NAME` or `CI_USER`). If that user does not exist yet, `bootstrap.sh` creates it with passwordless `sudo`, `docker` group access, and SSH keys synced from `/root/.ssh/authorized_keys` (and the invoking user's `~/.ssh/authorized_keys`).
 
 > **Tip for dual-NVMe servers:** If your machine has an unmounted second NVMe drive (check with `lsblk`), mount it at `/srv/ci` with XFS reflinks *before* running `bootstrap.sh` so caches and workspaces land on the dedicated drive:
 >
@@ -33,10 +33,10 @@ Run as a normal `sudo` user or as `root`.
    ./bootstrap.sh --harden-ssh
    ```
    `--harden-ssh` refuses to disable password login unless it detects a valid public key in `authorized_keys`.
-3. **Reload your shell and run diagnostics:**
+3. **Switch to `zo` (or SSH in as `zo@<host>`) and run diagnostics:**
    ```sh
-   exec zsh
-   ./bootstrap.sh --doctor
+   su - zo
+   ./bootstrap.sh --doctor    # or from root: ./bootstrap.sh --doctor --user zo
    ```
 
 ## Ephemeral GitHub Actions runners (k3s + ARC)
@@ -174,6 +174,7 @@ export GITHUB_PAT=ghp_...
 
 | Area | Configuration |
 | --- | --- |
+| Non-root user | Creates a non-root user (`zo` by default, configurable via `--user` / `CI_USER`) with passwordless `sudo`, `docker` group membership, systemd user lingering, and SSH `authorized_keys` synced from `root`/invoker; runs all user-space installs (`zsh`, `nvm`, `pnpm`, Bun, `uv`, `fx`, `k9s`, kubeconfig) as that user. |
 | System & kernel | Ubuntu 24.04+ base build tools (`build-essential`, `cmake`, `git-lfs`, `zstd`, `xfsprogs`, `nvme-cli`), unattended security upgrades, `sysctl` tuning (`fs.inotify.max_user_watches=1048576`, `vm.max_map_count=1048576`, `vm.swappiness=1`), and high `nofile`/`nproc` limits. |
 | Native CI libs | `libmagic1`, `libpq-dev`, `postgresql-client`, `ffmpeg`, Cairo/Pango/image libs, fonts, and headless Chromium / Playwright shared libraries. |
 | Containers & ARC | Official Docker Engine + Buildx + Compose plugin with tuned `/etc/docker/daemon.json` (`overlay2`, log rotation, BuildKit, high `nofile`). Optional `--with-k3s` installs k3s server (without Traefik, Tailscale-aware) + Helm 3; `runners/join-k3s-agent.sh` joins worker nodes over Tailscale. |

@@ -46,14 +46,57 @@ doctor_os() {
   doctor_info "Hardware: ${cores} logical CPUs, ${mem_gb} GiB RAM"
 }
 
-doctor_shell() {
-  local zsh_path current rc=${ZDOTDIR:-$HOME}/.zshrc managed=$HOME/.config/ci-up/zshrc.zsh
-  zsh_path=$(command -v zsh 2>/dev/null || true)
-  current=$(read_login_shell 2>/dev/null || true)
-  if [[ -n $zsh_path && $current == "$zsh_path" ]]; then
-    doctor_ok "Login shell: $current"
+doctor_user() {
+  local user=${TARGET_USER:-$(id -un)}
+  if ! id -u "$user" >/dev/null 2>&1; then
+    doctor_issue "User: '$user' does not exist"
+    TARGET_HOME=
+    return
+  fi
+  if [[ $user == "$(id -un)" ]]; then
+    TARGET_HOME=$HOME
   else
-    doctor_issue "Login shell: ${current:-unknown} (expected ${zsh_path:-/usr/bin/zsh})"
+    TARGET_HOME=$(user_home_dir "$user")
+  fi
+  doctor_ok "User: $user (home ${TARGET_HOME:-unknown})"
+  if [[ $(uname -s) == Linux ]]; then
+    if command -v getent >/dev/null 2>&1 && getent group sudo >/dev/null 2>&1; then
+      if id -nG "$user" | grep -qw sudo; then
+        doctor_ok "Sudo group: $user is in sudo"
+      else
+        doctor_issue "Sudo group: $user is not in sudo"
+      fi
+    fi
+    if command -v docker >/dev/null 2>&1 && command -v getent >/dev/null 2>&1 && getent group docker >/dev/null 2>&1; then
+      if id -nG "$user" | grep -qw docker; then
+        doctor_ok "Docker group: $user is in docker"
+      else
+        doctor_issue "Docker group: $user is not in docker"
+      fi
+    fi
+  fi
+}
+
+doctor_shell() {
+  local user=${TARGET_USER:-$(id -un)} home=${TARGET_HOME:-} zsh_path current zdotdir rc managed
+  if [[ -z $home ]]; then
+    doctor_issue "Login shell: cannot check (user '$user' home unavailable)"
+    doctor_issue "Managed zsh config: cannot check (user '$user' home unavailable)"
+    return
+  fi
+  if [[ $user == "$(id -un)" ]]; then
+    zdotdir=${ZDOTDIR:-$home}
+  else
+    zdotdir=$home
+  fi
+  rc=$zdotdir/.zshrc
+  managed=$home/.config/ci-up/zshrc.zsh
+  zsh_path=$(command -v zsh 2>/dev/null || true)
+  current=$(read_login_shell "$user" 2>/dev/null || true)
+  if [[ -n $zsh_path && $current == "$zsh_path" ]]; then
+    doctor_ok "Login shell ($user): $current"
+  else
+    doctor_issue "Login shell ($user): ${current:-unknown} (expected ${zsh_path:-/usr/bin/zsh})"
   fi
   if [[ -f $rc ]] && grep -Fqx -- "$ZSH_LOADER" "$rc" &&
      cmp -s "$ROOT/config/zshrc.zsh" "$managed"; then
@@ -64,12 +107,24 @@ doctor_shell() {
 }
 
 doctor_tools_and_runtimes() {
-  local bin=$HOME/.local/bin tool
-  export PATH="$bin:$HOME/.bun/bin:$PATH"
+  local user=${TARGET_USER:-$(id -un)} home=${TARGET_HOME:-} bin nvm_dir tool
+  if [[ -n $home ]]; then
+    bin=$home/.local/bin
+    if [[ $user == "$(id -un)" ]]; then
+      nvm_dir=${NVM_DIR:-$home/.nvm}
+      export PATH="$bin:$home/.bun/bin:$PATH"
+    else
+      nvm_dir=$home/.nvm
+      export PATH="$bin:$home/.bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    fi
+  else
+    bin=/nonexistent
+    nvm_dir=/nonexistent
+  fi
   for tool in git gh rg jq fzf tmux btop neofetch psql; do
     doctor_cmd "$tool" "$tool"
   done
-  doctor_file nvm "${NVM_DIR:-$HOME/.nvm}/nvm.sh" readable
+  doctor_file nvm "$nvm_dir/nvm.sh" readable
   doctor_file fx "$bin/fx" executable
   doctor_file k9s "$bin/k9s" executable
   doctor_file uv "$bin/uv" executable
@@ -186,6 +241,7 @@ run_doctor() {
   local DOCTOR_ISSUES=0
   printf 'ci-up doctor (local read-only checks)\n\n'
   doctor_os
+  doctor_user
   doctor_shell
   doctor_tools_and_runtimes
   doctor_system_tuning

@@ -9,6 +9,36 @@ run_root() {
   fi
 }
 
+run_as_user() {
+  local user=$1
+  shift
+  if [[ $(id -un) == "$user" ]]; then
+    "$@"
+  elif command -v runuser >/dev/null 2>&1; then
+    run_root runuser -u "$user" -- "$@"
+  else
+    run_root sudo -H -u "$user" -- "$@"
+  fi
+}
+
+valid_username() {
+  local name=$1
+  (( ${#name} >= 1 && ${#name} <= 32 )) &&
+    [[ $name != root ]] &&
+    [[ $name =~ ^[a-z_][a-z0-9_-]*$ ]]
+}
+
+user_home_dir() {
+  local user=$1 home=
+  if command -v getent >/dev/null 2>&1; then
+    home=$(getent passwd "$user" 2>/dev/null | awk -F: 'NR==1 {print $6}')
+  fi
+  if [[ -z $home && $user == "$(id -un)" ]]; then
+    home=$HOME
+  fi
+  printf '%s\n' "$home"
+}
+
 valid_hostname() {
   local name=$1
   (( ${#name} >= 1 && ${#name} <= 63 )) &&
@@ -103,6 +133,7 @@ install_base_packages() {
     rsync \
     smartmontools \
     software-properties-common \
+    sudo \
     sysstat \
     tar \
     tmux \
@@ -117,7 +148,7 @@ install_base_packages() {
     zsh \
     zsh-syntax-highlighting \
     zstd
-  git lfs install --skip-repo >/dev/null 2>&1 || true
+  run_root git lfs install --system --skip-repo >/dev/null 2>&1 || true
   if ! locale -a 2>/dev/null | grep -Eiq '^en_US\.utf-?8$'; then
     run_root locale-gen en_US.UTF-8 >/dev/null 2>&1 || true
     run_root update-locale LANG=en_US.UTF-8 >/dev/null 2>&1 || true
@@ -218,11 +249,124 @@ has_authorized_ssh_key() {
     grep -Eq '^[[:space:]]*(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)[[:space:]]+' "$file"
 }
 
+root_has_authorized_ssh_key() {
+  local file=$1
+  if [[ -r $file ]]; then
+    has_authorized_ssh_key "$file"
+  elif run_root test -f "$file" 2>/dev/null; then
+    run_root grep -Eq '^[[:space:]]*(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)[[:space:]]+' "$file"
+  else
+    return 1
+  fi
+}
+
+merge_authorized_keys() {
+  local dst=$1 src line
+  shift
+  for src in "$@"; do
+    [[ -f $src && -r $src ]] || continue
+    while IFS= read -r line || [[ -n $line ]]; do
+      if [[ $line =~ ^[[:space:]]*(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)[[:space:]]+ ]]; then
+        if [[ ! -f $dst ]] || ! grep -Fqx -- "$line" "$dst"; then
+          printf '%s\n' "$line" >> "$dst"
+        fi
+      fi
+    done < "$src"
+  done
+}
+
+sync_user_authorized_keys() {
+  local user=$1 group=$2 home=$3
+  local dst=$home/.ssh/authorized_keys key_dir=$WORK/ssh-keys merged orig
+  local -a sources=()
+  mkdir -p "$key_dir"
+  merged=$key_dir/merged
+  orig=$key_dir/orig
+
+  if run_root test -f "$dst" 2>/dev/null; then
+    run_root cat "$dst" > "$orig"
+    cp "$orig" "$merged"
+  else
+    : > "$orig"
+    : > "$merged"
+  fi
+
+  if [[ $home != /root ]] && run_root test -f /root/.ssh/authorized_keys 2>/dev/null; then
+    run_root cat /root/.ssh/authorized_keys > "$key_dir/root_keys"
+    sources+=("$key_dir/root_keys")
+  fi
+  if [[ -n ${HOME:-} && $HOME != "$home" && $HOME != /root && -f $HOME/.ssh/authorized_keys && -r $HOME/.ssh/authorized_keys ]]; then
+    cp "$HOME/.ssh/authorized_keys" "$key_dir/invoker_keys"
+    sources+=("$key_dir/invoker_keys")
+  fi
+
+  if (( ${#sources[@]} > 0 )); then
+    merge_authorized_keys "$merged" "${sources[@]}"
+  fi
+
+  if has_authorized_ssh_key "$merged" && { ! run_root test -f "$dst" 2>/dev/null || ! cmp -s "$orig" "$merged"; }; then
+    printf 'Syncing SSH authorized_keys to %s...\n' "$dst"
+    run_root install -d -m 700 -o "$user" -g "$group" "$home/.ssh"
+    run_root install -m 600 -o "$user" -g "$group" "$merged" "$dst"
+  fi
+}
+
+ensure_target_user() {
+  local user=${TARGET_USER:-zo} group home sudoers_file tmp_sudoers
+  valid_username "$user" || { warn "Invalid non-root user: $user"; return 1; }
+
+  if ! id -u "$user" >/dev/null 2>&1; then
+    printf 'Creating non-root user %s...\n' "$user"
+    run_root useradd -m -s /bin/bash -G sudo "$user"
+  else
+    printf 'Using existing non-root user %s...\n' "$user"
+    if getent group sudo >/dev/null 2>&1 && ! id -nG "$user" | grep -qw sudo; then
+      printf 'Adding %s to the sudo group...\n' "$user"
+      run_root usermod -aG sudo "$user"
+    fi
+  fi
+
+  home=$(user_home_dir "$user")
+  if [[ -z $home ]]; then
+    warn "Could not resolve home directory for user $user."
+    return 1
+  fi
+  TARGET_HOME=$home
+  group=$(id -gn "$user")
+
+  if [[ ! -d $home ]]; then
+    run_root mkdir -p "$home"
+    run_root chown "$user:$group" "$home"
+  fi
+
+  sudoers_file=/etc/sudoers.d/90-ci-up-$user
+  if ! run_root test -f "$sudoers_file" 2>/dev/null || ! run_root grep -Fqx -- "$user ALL=(ALL) NOPASSWD:ALL" "$sudoers_file" 2>/dev/null; then
+    tmp_sudoers=$(mktemp "$WORK/sudoers.XXXXXX")
+    printf '# Managed by ci-up: passwordless sudo for %s.\n%s ALL=(ALL) NOPASSWD:ALL\n' "$user" "$user" > "$tmp_sudoers"
+    chmod 440 "$tmp_sudoers"
+    if command -v visudo >/dev/null 2>&1 && ! run_root visudo -cf "$tmp_sudoers" >/dev/null 2>&1; then
+      warn "Generated sudoers drop-in failed visudo check; skipping $sudoers_file."
+    else
+      run_root install -d -m 755 /etc/sudoers.d
+      run_root install -m 440 "$tmp_sudoers" "$sudoers_file"
+    fi
+  fi
+
+  sync_user_authorized_keys "$user" "$group" "$home"
+
+  if command -v loginctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    run_root loginctl enable-linger "$user" >/dev/null 2>&1 || true
+  fi
+}
+
 harden_ssh() {
+  local target_keyfile=${TARGET_HOME:-$HOME}/.ssh/authorized_keys
   local keyfile=$HOME/.ssh/authorized_keys
   local dropin=/etc/ssh/sshd_config.d/99-ci-up-hardening.conf
-  if ! has_authorized_ssh_key "$keyfile" && ! has_authorized_ssh_key /root/.ssh/authorized_keys; then
-    warn "Refusing to disable SSH password auth: no valid public key found in $keyfile or /root/.ssh/authorized_keys."
+  if ! root_has_authorized_ssh_key "$target_keyfile" &&
+     ! root_has_authorized_ssh_key "$keyfile" &&
+     ! root_has_authorized_ssh_key /root/.ssh/authorized_keys; then
+    warn "Refusing to disable SSH password auth: no valid public key found in $target_keyfile or /root/.ssh/authorized_keys."
     return 1
   fi
   printf 'Hardening SSH configuration (%s)...\n' "$dropin"

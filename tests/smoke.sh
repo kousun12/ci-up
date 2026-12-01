@@ -37,22 +37,30 @@ mkdir -p "$HOME"
 plan=$(/bin/bash "$ROOT/bootstrap.sh" --dry-run)
 [[ $plan == *'Ubuntu 24.04+'* && $plan == *'Playwright'* && $plan == *'Docker Engine'* &&
    $plan == *'Tailscale'* && $plan == *'UFW firewall'* && $plan == *'/srv/ci/cache/'* &&
-   $plan == *'ci-up-prune.timer'* &&
+   $plan == *'ci-up-prune.timer'* && $plan == *"non-root user 'zo'"* &&
+   $plan == *"for 'zo'"* &&
    $plan != *'k3s'* && $plan != *'Disable SSH password'* && $plan != *'Set system hostname'* ]]
 
-plan=$(/bin/bash "$ROOT/bootstrap.sh" --dry-run --with-k3s --harden-ssh --hostname ci-lax-1 --data-dir /mnt/nvme)
-[[ $plan == *'k3s'* && $plan == *'Disable SSH password'* && $plan == *'ci-lax-1'* && $plan == *'/mnt/nvme/cache/'* ]]
+plan=$(/bin/bash "$ROOT/bootstrap.sh" --dry-run --user alice --with-k3s --harden-ssh --hostname ci-lax-1 --data-dir /mnt/nvme)
+[[ $plan == *"non-root user 'alice'"* && $plan == *"for 'alice'"* &&
+   $plan == *'k3s'* && $plan == *'Disable SSH password'* && $plan == *'ci-lax-1'* && $plan == *'/mnt/nvme/cache/'* ]]
 
 plan=$(/bin/bash "$ROOT/bootstrap.sh" --dry-run --skip-docker --skip-runtimes --skip-firewall --skip-prune-timer)
 [[ $plan != *'Docker Engine'* && $plan != *'Install nvm'* && $plan != *'UFW firewall'* && $plan != *'ci-up-prune.timer'* ]]
 
 [[ -z $(ls -A "$HOME") ]]
 
-# 4. Reject invalid flag combinations and invalid hostnames/paths.
+# 4. Reject invalid flag combinations and invalid users/hostnames/paths.
 for bad in \
   '--doctor --dry-run' \
   '--doctor --with-k3s' \
   '--doctor --hostname ci-1' \
+  '--user' \
+  '--user=' \
+  '--user root' \
+  '--user BadUser' \
+  '--user 123bad' \
+  '--user bad.name' \
   '--hostname' \
   '--hostname=' \
   '--hostname -bad' \
@@ -65,6 +73,10 @@ for bad in \
   [[ $rc == 64 ]]
 done
 
+rc=0
+/bin/bash "$ROOT/bootstrap.sh" --doctor --user root >/dev/null 2>&1 || rc=$?
+[[ $rc == 64 ]]
+
 # 5. Exercise --doctor in read-only mode.
 rc=0
 report=$(/bin/bash "$ROOT/bootstrap.sh" --doctor --data-dir "$scratch/missing-ci") || rc=$?
@@ -73,11 +85,24 @@ report=$(/bin/bash "$ROOT/bootstrap.sh" --doctor --data-dir "$scratch/missing-ci
    $report == *'No changes made.'* ]]
 [[ -z $(ls -A "$HOME") ]]
 
+rc=0
+missing_user_report=$(/bin/bash "$ROOT/bootstrap.sh" --doctor --user nonexistent_ci_up_user --data-dir "$scratch/missing-ci") || rc=$?
+[[ $rc == 1 && $missing_user_report == *"CHECK User: 'nonexistent_ci_up_user' does not exist"* ]]
+
 # 6. Unit-test lib helpers without touching the host.
 # shellcheck source=../lib/system.sh
 source "$ROOT/lib/system.sh"
 # shellcheck source=../lib/shell.sh
 source "$ROOT/lib/shell.sh"
+
+valid_username zo
+valid_username ci_user-1
+for bad_user in '' 'root' 'Bad' '1user' 'a.b' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'; do
+  if valid_username "$bad_user"; then
+    printf 'Expected invalid username to fail: %s\n' "$bad_user" >&2
+    exit 1
+  fi
+done
 
 valid_hostname ci-lax-1
 valid_hostname a
@@ -88,14 +113,23 @@ for bad_host in '' '-bad' 'bad-' 'bad.local'; do
   fi
 done
 
-# SSH key detector must reject empty/comment-only files and accept valid public keys.
+# SSH key detector and merge helper must ignore comments/blanks, preserve existing lines, and avoid duplicates.
 printf '# only comments\n\n' > "$scratch/empty_keys"
 if has_authorized_ssh_key "$scratch/empty_keys"; then
   printf 'Expected empty authorized_keys to be rejected\n' >&2
   exit 1
 fi
-printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixtureKeyForSmokeTestsOnly test@example\n' > "$scratch/valid_keys"
+key1='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixtureKeyForSmokeTestsOnly test1@example'
+key2='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISecondFixtureKeyForSmokeTests test2@example'
+printf '# comment\n%s\n\n' "$key1" > "$scratch/valid_keys"
+printf '%s\n%s\n' "$key1" "$key2" > "$scratch/more_keys"
 has_authorized_ssh_key "$scratch/valid_keys"
+printf '# keep existing comment\n%s\n' "$key1" > "$scratch/merged_keys"
+merge_authorized_keys "$scratch/merged_keys" "$scratch/empty_keys" "$scratch/valid_keys" "$scratch/more_keys"
+merge_authorized_keys "$scratch/merged_keys" "$scratch/more_keys"
+[[ $(grep -Fc "$key1" "$scratch/merged_keys") == 1 ]]
+[[ $(grep -Fc "$key2" "$scratch/merged_keys") == 1 ]]
+grep -Fqx '# keep existing comment' "$scratch/merged_keys"
 
 # 7. Exercise install_zsh_config backup and idempotency.
 printf '# Existing config\nexport CI_UP_TEST=untouched\n' > "$HOME/.zshrc"

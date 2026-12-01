@@ -2,8 +2,7 @@
 ZSH_LOADER='[[ ! -r "$HOME/.config/ci-up/zshrc.zsh" ]] || source "$HOME/.config/ci-up/zshrc.zsh"'
 
 read_login_shell() {
-  local user
-  user=$(id -un)
+  local user=${1:-$(id -un)}
   if command -v getent >/dev/null 2>&1; then
     getent passwd "$user" | awk -F: '{print $7}'
   else
@@ -12,16 +11,16 @@ read_login_shell() {
 }
 
 login_shell() {
-  local zsh_path current
+  local user=${1:-${TARGET_USER:-$(id -un)}} zsh_path current
   zsh_path=$(command -v zsh || true)
   if [[ -z $zsh_path ]]; then
     warn 'zsh is not installed; skipping login shell change.'
     return
   fi
-  current=$(read_login_shell)
+  current=$(read_login_shell "$user")
   if [[ $current != "$zsh_path" ]]; then
-    printf 'Setting login shell to %s...\n' "$zsh_path"
-    run_root chsh -s "$zsh_path" "$(id -un)" || warn "Could not change login shell to $zsh_path."
+    printf 'Setting login shell for %s to %s...\n' "$user" "$zsh_path"
+    run_root chsh -s "$zsh_path" "$user" || warn "Could not change login shell for $user to $zsh_path."
   fi
 }
 

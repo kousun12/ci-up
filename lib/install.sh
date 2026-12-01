@@ -145,9 +145,10 @@ install_docker() {
     warn "Existing $daemon_dst differs from ci-up default; keeping existing config unchanged."
   fi
 
-  if (( EUID != 0 )) && ! id -nG "$(id -un)" | grep -qw docker; then
-    printf 'Adding %s to the docker group...\n' "$(id -un)"
-    run_root usermod -aG docker "$(id -un)"
+  local docker_user=${TARGET_USER:-$(id -un)}
+  if [[ $docker_user != root ]] && id -u "$docker_user" >/dev/null 2>&1 && ! id -nG "$docker_user" | grep -qw docker; then
+    printf 'Adding %s to the docker group...\n' "$docker_user"
+    run_root usermod -aG docker "$docker_user"
   fi
   run_root systemctl enable --now docker >/dev/null 2>&1 || true
 }
@@ -280,10 +281,19 @@ install_k3s_and_helm() {
   fi
 
   if [[ -r /etc/rancher/k3s/k3s.yaml ]]; then
-    mkdir -p "$HOME/.kube"
-    if [[ ! -e $HOME/.kube/config ]]; then
-      cp /etc/rancher/k3s/k3s.yaml "$HOME/.kube/config"
-      chmod 600 "$HOME/.kube/config"
+    local kube_user=${TARGET_USER:-$(id -un)} kube_home=${TARGET_HOME:-$HOME} kube_group
+    if [[ $kube_user != "$(id -un)" ]] && id -u "$kube_user" >/dev/null 2>&1; then
+      kube_group=$(id -gn "$kube_user")
+      run_root install -d -m 700 -o "$kube_user" -g "$kube_group" "$kube_home/.kube"
+      if ! run_root test -e "$kube_home/.kube/config"; then
+        run_root install -m 600 -o "$kube_user" -g "$kube_group" /etc/rancher/k3s/k3s.yaml "$kube_home/.kube/config"
+      fi
+    else
+      mkdir -p "$kube_home/.kube"
+      if [[ ! -e $kube_home/.kube/config ]]; then
+        cp /etc/rancher/k3s/k3s.yaml "$kube_home/.kube/config"
+        chmod 600 "$kube_home/.kube/config"
+      fi
     fi
   fi
 
